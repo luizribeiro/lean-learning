@@ -221,6 +221,30 @@ static bool parse_u64(const char *text, uint64_t *value) {
     return true;
 }
 
+static bool parse_int(const char *text, int *value) {
+    uint64_t parsed;
+    if (!parse_u64(text, &parsed)) {
+        return false;
+    }
+    if (parsed > INT_MAX) {
+        fprintf(stderr, "value out of range: %s\n", text);
+        return false;
+    }
+    *value = (int)parsed;
+    return true;
+}
+
+static bool parse_double(const char *text, double *value) {
+    char *end = NULL;
+    errno = 0;
+    double parsed = strtod(text, &end);
+    if (errno != 0 || end == text || *end != '\0' || !isfinite(parsed) || parsed < 0.0) {
+        fprintf(stderr, "invalid non-negative finite number: %s\n", text);
+        return false;
+    }
+    *value = parsed;
+    return true;
+}
 
 static char *read_file(const char *path) {
     FILE *file = fopen(path, "rb");
@@ -300,6 +324,14 @@ static bool load_upper_rows(const char *path, int n, Graph *graph) {
     return true;
 }
 
+static void print_upper_rows(const Graph *graph) {
+    printf("[");
+    for (int u = 0; u < graph->n; ++u) {
+        uint64_t lower_and_diagonal = u == 63 ? UINT64_MAX : (UINT64_C(1) << (u + 1)) - 1;
+        uint64_t row = graph->rows[u] & ~lower_and_diagonal;
+        printf("%" PRIu64 "%s", row, u + 1 == graph->n ? "]\n" : ",\n ");
+    }
+}
 
 static Graph paley_seventeen(void) {
     Graph graph = {.n = 17, .rows = {0}};
@@ -507,6 +539,18 @@ static bool run_selftest(const char *seed_file, uint64_t seed) {
     return true;
 }
 
+static double elapsed_seconds(struct timespec start, struct timespec end) {
+    return (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
+}
+
+static void usage(FILE *stream) {
+    fprintf(stream,
+            "usage: ramsey-search s t n [--seed-file rows.txt] [--restarts N] "
+            "[--max-iters N] [--rng-seed N]\n"
+            "       [--tabu-tenure N] [--temperature X] [--seed-perturb N] "
+            "[--s-weight N] [--t-weight N]\n"
+            "       ramsey-search --selftest --seed-file rows.txt [--rng-seed N]\n");
+}
 
 static bool option_value(int argc, char **argv, int *index, const char **value) {
     if (*index + 1 >= argc) {
@@ -518,24 +562,96 @@ static bool option_value(int argc, char **argv, int *index, const char **value) 
 }
 
 int main(int argc, char **argv) {
-    const char *seed_file = NULL;
-    uint64_t rng_seed = 1;
-    if (argc < 2 || strcmp(argv[1], "--selftest") != 0) {
-        fprintf(stderr,
-                "usage: ramsey-search --selftest --seed-file rows.txt [--rng-seed N]\n");
-        return 2;
+    bool selftest = argc >= 2 && strcmp(argv[1], "--selftest") == 0;
+    Options options = {.s = 0,
+                       .t = 0,
+                       .n = 0,
+                       .restarts = 100,
+                       .max_iters = 100000,
+                       .rng_seed = UINT64_C(1),
+                       .tabu_tenure = 7,
+                       .seed_perturb = 8,
+                       .temperature = 0.15,
+                       .s_weight = 1,
+                       .t_weight = 1,
+                       .seed_file = NULL};
+    int first_option;
+    if (selftest) {
+        first_option = 2;
+    } else {
+        if (argc < 4 || !parse_int(argv[1], &options.s) || !parse_int(argv[2], &options.t) ||
+            !parse_int(argv[3], &options.n)) {
+            usage(stderr);
+            return 2;
+        }
+        first_option = 4;
     }
-    for (int i = 2; i < argc; ++i) {
+
+    for (int i = first_option; i < argc; ++i) {
         const char *value = NULL;
         if (strcmp(argv[i], "--seed-file") == 0) {
             if (!option_value(argc, argv, &i, &value)) return 2;
-            seed_file = value;
+            options.seed_file = value;
+        } else if (strcmp(argv[i], "--restarts") == 0) {
+            if (!option_value(argc, argv, &i, &value) || !parse_u64(value, &options.restarts)) return 2;
+        } else if (strcmp(argv[i], "--max-iters") == 0) {
+            if (!option_value(argc, argv, &i, &value) || !parse_u64(value, &options.max_iters)) return 2;
         } else if (strcmp(argv[i], "--rng-seed") == 0) {
-            if (!option_value(argc, argv, &i, &value) || !parse_u64(value, &rng_seed)) return 2;
+            if (!option_value(argc, argv, &i, &value) || !parse_u64(value, &options.rng_seed)) return 2;
+        } else if (strcmp(argv[i], "--tabu-tenure") == 0) {
+            if (!option_value(argc, argv, &i, &value) || !parse_u64(value, &options.tabu_tenure)) return 2;
+        } else if (strcmp(argv[i], "--temperature") == 0) {
+            if (!option_value(argc, argv, &i, &value) || !parse_double(value, &options.temperature)) return 2;
+        } else if (strcmp(argv[i], "--seed-perturb") == 0) {
+            if (!option_value(argc, argv, &i, &value) || !parse_u64(value, &options.seed_perturb)) return 2;
+        } else if (strcmp(argv[i], "--s-weight") == 0) {
+            if (!option_value(argc, argv, &i, &value) || !parse_u64(value, &options.s_weight)) return 2;
+        } else if (strcmp(argv[i], "--t-weight") == 0) {
+            if (!option_value(argc, argv, &i, &value) || !parse_u64(value, &options.t_weight)) return 2;
         } else {
             fprintf(stderr, "unknown option: %s\n", argv[i]);
+            usage(stderr);
             return 2;
         }
     }
-    return run_selftest(seed_file, rng_seed) ? 0 : 1;
+
+    if (selftest) {
+        return run_selftest(options.seed_file, options.rng_seed) ? 0 : 1;
+    }
+    if (options.n < 2 || options.n > MAX_VERTICES || options.s < 2 || options.t < 2 ||
+        options.s > options.n || options.t > options.n || options.restarts == 0 ||
+        options.s_weight == 0 || options.t_weight == 0) {
+        fprintf(stderr, "require 2 <= s,t <= n <= 64 and positive restarts and weights\n");
+        return 2;
+    }
+
+    Graph seed_graph;
+    Graph *seed = NULL;
+    if (options.seed_file != NULL) {
+        if (!load_upper_rows(options.seed_file, options.n, &seed_graph)) {
+            return 1;
+        }
+        seed = &seed_graph;
+    }
+
+    struct timespec start;
+    struct timespec end;
+    timespec_get(&start, TIME_UTC);
+    SearchResult result = tabu_search(&options, seed);
+    timespec_get(&end, TIME_UTC);
+    double elapsed = elapsed_seconds(start, end);
+
+    printf("RESULT %s\n", result.found ? "FOUND" : "NOT_FOUND");
+    printf("BEST_OBJECTIVE=%" PRIu64 " K%d=%" PRIu64 " COMPLEMENT_K%d=%" PRIu64 "\n",
+           weighted_objective(result.best_objective, &options), options.s,
+           result.best_objective.graph_cliques, options.t,
+           result.best_objective.complement_cliques);
+    printf("ITERATIONS=%" PRIu64 " BEST_ITERATION=%" PRIu64 " BEST_RESTART=%" PRIu64 "\n",
+           result.iterations, result.best_iteration, result.best_restart);
+    printf("ELAPSED_SECONDS=%.6f\n", elapsed);
+    if (result.found) {
+        printf("ofBits upper-triangular rows:\n");
+        print_upper_rows(&result.best_graph);
+    }
+    return result.found ? 0 : 1;
 }
