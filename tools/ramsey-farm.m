@@ -35,6 +35,7 @@ enum {
 static const uint8_t CHECKPOINT_MAGIC[8] = {'R', 'A', 'M', 'F', 'A', 'R', 'M', '\0'};
 static volatile sig_atomic_t interrupt_count = 0;
 static uint32_t selftest_interrupt_at_round = 0;
+static bool selftest_fail_journal_append = false;
 
 /* Keep this layout synchronized with MSL ChainState: recent[16] and the 1632-byte assert. */
 typedef struct {
@@ -77,6 +78,7 @@ typedef struct {
     uint32_t checkpoint_every;
     const char *checkpoint_path;
     const char *resume_path;
+    const char *journal_path;
     bool t_n_explicit;
     bool chains_explicit;
     bool iterations_explicit;
@@ -101,6 +103,7 @@ typedef struct {
     double elapsed;
     bool interrupted;
     bool io_ok;
+    uint64_t journal_entries;
 } FarmResult;
 
 typedef struct {
@@ -150,6 +153,7 @@ typedef struct {
     uint32_t *last_claims;
     uint64_t *seen_hashes;
     FinalistTracker tracker;
+    FILE *journal;
 } FarmHost;
 
 static const char *const KERNEL_SOURCE =
@@ -564,6 +568,20 @@ static void restore_checkpoint_result(const CheckpointHeader *header, FarmResult
     memcpy(result->exact_graph.rows, header->exact_rows, sizeof(header->exact_rows));
 }
 
+static bool append_journal(FILE *journal, uint32_t round, const FarmResult *result,
+                           const Graph *graph) {
+    if (journal == NULL) return true;
+    if (selftest_fail_journal_append) return false;
+    if (fprintf(journal, "round=%u iterations=%" PRIu64 " exact=%d rows=[", round,
+                result->chain_iterations, result->best_exact) < 0) return false;
+    for (int u = 0; u < graph->n; ++u) {
+        uint64_t lower = u == 63 ? UINT64_MAX : (UINT64_C(1) << (u + 1)) - 1;
+        if (fprintf(journal, "%" PRIu64 "%s", graph->rows[u] & ~lower,
+                    u + 1 == graph->n ? "]\n" : ",") < 0) return false;
+    }
+    return fflush(journal) == 0;
+}
+
 static bool make_metal_farm(MetalFarm *farm) {
     farm->device = MTLCreateSystemDefaultDevice();
     if (farm->device == nil) {
@@ -666,7 +684,7 @@ static bool audit_triangle_free_batch(const ChainState *states, const Options *o
 
 static bool measure_finalist(const Graph *graph, int sampled, const Options *options,
                              uint32_t round, bool verbose, FinalistTracker *tracker,
-                             FarmResult *result) {
+                             FILE *journal, FarmResult *result) {
     if (!graph_representation_valid(graph) || has_clique(graph, 3, false)) {
         result->invariant_ok = false;
         return false;
@@ -690,6 +708,11 @@ static bool measure_finalist(const Graph *graph, int sampled, const Options *opt
             printf("round=%u best-exact-independence=%d (CPU verified)\n", round + 1, exact);
             fflush(stdout);
         }
+        if (!append_journal(journal, round + 1, result, graph)) {
+            fprintf(stderr, "warning: could not append finalist journal; search continues\n");
+        } else if (journal != NULL) {
+            ++result->journal_entries;
+        }
     }
     return true;
 }
@@ -697,7 +720,8 @@ static bool measure_finalist(const Graph *graph, int sampled, const Options *opt
 static bool verify_claims_and_track_best(ChainState *states, const Options *options,
                                          uint32_t round, int minimum, int maximum,
                                          uint32_t *last_claims, bool verbose,
-                                         FinalistTracker *tracker, FarmResult *result) {
+                                         FinalistTracker *tracker, FILE *journal,
+                                         FarmResult *result) {
     for (uint32_t chain = 0; chain < options->chains; ++chain) {
         ChainState *state = &states[chain];
         if ((int)state->best < result->best_sampled) {
@@ -709,7 +733,7 @@ static bool verify_claims_and_track_best(ChainState *states, const Options *opti
                 fflush(stdout);
             }
             (void)measure_finalist(&result->graph, state->best, options, round, verbose,
-                                   tracker, result);
+                                   tracker, journal, result);
             if (!result->invariant_ok || !result->io_ok || result->found) {
                 return result->invariant_ok && result->io_ok;
             }
@@ -722,7 +746,7 @@ static bool verify_claims_and_track_best(ChainState *states, const Options *opti
             result->found = true;
             result->graph = claim;
             (void)measure_finalist(&claim, state->claim, options, round, verbose,
-                                   tracker, result);
+                                   tracker, journal, result);
             return result->invariant_ok && result->io_ok;
         }
     }
@@ -731,7 +755,7 @@ static bool verify_claims_and_track_best(ChainState *states, const Options *opti
 
 static bool track_round_finalists(const ChainState *states, const Options *options,
                                   uint32_t round, bool verbose, FinalistTracker *tracker,
-                                  FarmResult *result) {
+                                  FILE *journal, FarmResult *result) {
     int measured = 0;
     for (int sampled = result->best_sampled;
          sampled <= options->n && measured < FINALISTS_PER_ROUND; ++sampled) {
@@ -739,7 +763,8 @@ static bool track_round_finalists(const ChainState *states, const Options *optio
              chain < options->chains && measured < FINALISTS_PER_ROUND; ++chain) {
             if ((int)states[chain].best != sampled) continue;
             Graph graph = graph_from_rows(states[chain].best_rows, options->n);
-            if (measure_finalist(&graph, sampled, options, round, verbose, tracker, result)) {
+            if (measure_finalist(&graph, sampled, options, round, verbose, tracker, journal,
+                                 result)) {
                 ++measured;
             }
             if (!result->invariant_ok || !result->io_ok || result->found) {
@@ -790,10 +815,18 @@ static bool prepare_farm_host(const MetalFarm *farm, const Options *options,
         }
     }
     host->tracker = (FinalistTracker){host->seen_hashes, 0, capacity};
+    host->journal = options->journal_path == NULL ? NULL : fopen(options->journal_path, "a");
+    if (options->journal_path != NULL && host->journal == NULL) {
+        fprintf(stderr, "warning: cannot append journal %s; search continues\n",
+                options->journal_path);
+    }
     return true;
 }
 
 static void cleanup_farm_host(FarmHost *host) {
+    if (host->journal != NULL && fclose(host->journal) != 0) {
+        fprintf(stderr, "warning: could not close finalist journal cleanly\n");
+    }
     free(host->last_claims);
     free(host->seen_hashes);
 }
@@ -863,12 +896,13 @@ static FarmResult run_farm(const MetalFarm *farm, const Options *options,
             break;
         }
         if (!verify_claims_and_track_best(host.states, options, round, minimum, maximum,
-                                          host.last_claims, verbose, &host.tracker, &result) ||
+                                          host.last_claims, verbose, &host.tracker, host.journal,
+                                          &result) ||
             result.found) {
             break;
         }
         if (!track_round_finalists(host.states, options, round, verbose, &host.tracker,
-                                   &result) ||
+                                   host.journal, &result) ||
             result.found) {
             break;
         }
@@ -1032,7 +1066,9 @@ static bool deterministic_resume_selftest(const MetalFarm *farm, uint64_t seed) 
 static bool interrupt_precedence_selftest(const MetalFarm *farm, uint64_t seed) {
     char paused_path[64];
     char found_path[64];
-    if (!make_temporary_path(paused_path) || !make_temporary_path(found_path)) return false;
+    char journal_path[64];
+    if (!make_temporary_path(paused_path) || !make_temporary_path(found_path) ||
+        !make_temporary_path(journal_path)) return false;
     Options paused = {.t = 2, .n = 10, .chains = 32, .iterations_per_round = 16,
                       .max_rounds = 4, .rng_seed = seed, .checkpoint_every = 8,
                       .checkpoint_path = paused_path};
@@ -1049,10 +1085,12 @@ static bool interrupt_precedence_selftest(const MetalFarm *farm, uint64_t seed) 
 
     Options winning = {.t = 5, .n = 13, .chains = 8192, .iterations_per_round = 512,
                        .max_rounds = 1, .rng_seed = seed + 1, .checkpoint_every = 8,
-                       .checkpoint_path = found_path};
+                       .checkpoint_path = found_path, .journal_path = journal_path};
     selftest_interrupt_at_round = 1;
+    selftest_fail_journal_append = true;
     FarmResult found_result = run_farm(farm, &winning, NULL, false, false);
     selftest_interrupt_at_round = 0;
+    selftest_fail_journal_append = false;
     interrupt_count = 0;
     Options found_load = winning;
     CheckpointData found_data = {0};
@@ -1062,9 +1100,47 @@ static bool interrupt_precedence_selftest(const MetalFarm *farm, uint64_t seed) 
     free(found_data.states);
     (void)unlink(paused_path);
     (void)unlink(found_path);
+    (void)unlink(journal_path);
     if (!paused_ok || !found_ok) return false;
     printf("selftest: pending interrupt completed its round and wrote a checkpoint\n");
-    printf("selftest: verified witness won over a same-round pending interrupt\n");
+    printf("selftest: verified witness won over same-round interrupt and journal failure\n");
+    return true;
+}
+
+static bool journal_file_is_strict(const char *path, uint64_t expected_entries) {
+    FILE *file = fopen(path, "r");
+    if (file == NULL) return false;
+    char line[4096];
+    uint64_t entries = 0;
+    int previous = INT_MAX;
+    bool strict = true;
+    while (fgets(line, sizeof(line), file) != NULL) {
+        const char *field = strstr(line, " exact=");
+        int exact = 0;
+        if (field == NULL || sscanf(field, " exact=%d", &exact) != 1 || exact >= previous ||
+            strchr(line, '\n') == NULL) {
+            strict = false;
+            break;
+        }
+        previous = exact;
+        ++entries;
+    }
+    if (ferror(file) != 0 || fclose(file) != 0) strict = false;
+    return strict && entries > 0 && entries == expected_entries;
+}
+
+static bool journal_selftest(const MetalFarm *farm, uint64_t seed) {
+    char path[64];
+    if (!make_temporary_path(path)) return false;
+    Options options = {.t = 10, .n = 40, .chains = 1024, .iterations_per_round = 256,
+                       .max_rounds = 6, .rng_seed = seed, .journal_path = path};
+    FarmResult result = run_farm(farm, &options, NULL, false, false);
+    bool ok = result.invariant_ok && result.io_ok &&
+              journal_file_is_strict(path, result.journal_entries);
+    (void)unlink(path);
+    if (!ok) return false;
+    printf("selftest: finalist journal has %" PRIu64
+           " entries with strictly decreasing exact values\n", result.journal_entries);
     return true;
 }
 
@@ -1112,6 +1188,10 @@ static bool run_selftest(const MetalFarm *farm, uint64_t seed) {
     }
     if (!interrupt_precedence_selftest(farm, seed + 4)) {
         fprintf(stderr, "selftest: interrupt precedence checks FAILED\n");
+        return false;
+    }
+    if (!journal_selftest(farm, seed + 6)) {
+        fprintf(stderr, "selftest: finalist journal checks FAILED\n");
         return false;
     }
     printf("selftest: PASS\n");
@@ -1188,8 +1268,9 @@ static void usage(FILE *stream) {
     fprintf(stream,
             "usage: ramsey-farm t n [--chains N] [--iters-per-round K] "
             "[--max-rounds R] [--rng-seed S] [--checkpoint FILE] "
-            "[--checkpoint-every R]\n"
-            "       ramsey-farm --resume FILE [--checkpoint NEWFILE] [--max-rounds R]\n"
+            "[--checkpoint-every R] [--journal FILE]\n"
+            "       ramsey-farm --resume FILE [--checkpoint NEWFILE] [--max-rounds R] "
+            "[--journal FILE]\n"
             "       (--resume writes back to FILE unless --checkpoint overrides it)\n"
             "       ramsey-farm --selftest [--rng-seed S]\n"
             "       ramsey-farm --bench [--chains N] [--iters-per-round K] "
@@ -1221,7 +1302,7 @@ static bool parse_options(int argc, char **argv, int start, bool selftest, Optio
                            strcmp(name, "--max-rounds") == 0;
         bool campaign_option = farm_budget || strcmp(name, "--checkpoint") == 0 ||
                                strcmp(name, "--checkpoint-every") == 0 ||
-                               strcmp(name, "--resume") == 0;
+                               strcmp(name, "--resume") == 0 || strcmp(name, "--journal") == 0;
         if (selftest && campaign_option) {
             fprintf(stderr, "%s is not accepted with --selftest\n", name);
             return false;
@@ -1245,6 +1326,8 @@ static bool parse_options(int argc, char **argv, int start, bool selftest, Optio
             options->checkpoint_every_explicit = true;
         } else if (strcmp(name, "--resume") == 0) {
             options->resume_path = value;
+        } else if (strcmp(name, "--journal") == 0) {
+            options->journal_path = value;
         } else {
             fprintf(stderr, "unknown option: %s\n", name);
             return false;
@@ -1300,8 +1383,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "--checkpoint-every requires --checkpoint or --resume\n");
             return 2;
         }
-        if (benchmark && (options.checkpoint_path != NULL || options.resume_path != NULL)) {
-            fprintf(stderr, "checkpoint and resume options are campaign-only\n");
+        if (benchmark && (options.checkpoint_path != NULL || options.resume_path != NULL ||
+                          options.journal_path != NULL)) {
+            fprintf(stderr, "checkpoint, resume, and journal options are campaign-only\n");
             return 2;
         }
         if (!selftest && !benchmark &&
