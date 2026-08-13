@@ -1,52 +1,54 @@
 # Lean Learning
 
-This project contains a small Lean 4 proof that `-2` is even. The Lean
-environment is provided by Nix and pinned by `flake.lock`.
+A Lean 4 learning project built on [Mathlib](https://github.com/leanprover-community/mathlib4),
+structured as a [Lake](https://github.com/leanprover/lean4/tree/master/src/lake) package.
 
-## Using direnv
+## Layout
 
-Install [Nix](https://nixos.org/download/) and
-[direnv](https://direnv.net/), then enable direnv's shell hook. From this
-directory, approve the environment once:
+- `LeanLearning.lean` — root module; every file under `LeanLearning/` must be
+  imported here so that `lake build` checks it.
+- `LeanLearning/Basics/` — fundamentals and first proofs.
+- `lean-toolchain` — the exact Lean version, kept in sync with Mathlib.
+
+## Setup
+
+Install [Nix](https://nixos.org/download/) and [direnv](https://direnv.net/),
+then from this directory:
 
 ```sh
 direnv allow
 ```
 
-After that, entering the directory automatically loads the Lean environment.
-Compile and check the proof with:
+The dev shell provides [elan](https://github.com/leanprover/elan), which reads
+`lean-toolchain` and installs the matching Lean/Lake on first use. Without
+direnv, use `nix develop` to enter the shell manually.
+
+Before the first build, download Mathlib's prebuilt binaries (a few GB, but
+far faster than compiling Mathlib locally):
 
 ```sh
-lean Main.lean
+lake exe cache get
 ```
 
-Lean exits without output when the file is valid. Any syntax, type, or proof
-errors are printed to the terminal.
+## Building
 
-## Using Nix directly
-
-If you do not use direnv, enter the development shell manually:
+`lake build` compiles every module imported from `LeanLearning.lean`. A file
+that compiles is a machine-checked proof — there is no separate test suite:
 
 ```sh
-nix develop
-lean Main.lean
+lake build
 ```
 
-Alternatively, run Lean without opening an interactive shell:
+CI runs the same build on every push via
+[lean-action](https://github.com/leanprover/lean-action).
+
+## Updating Mathlib
+
+The `Update Dependencies` workflow (`.github/workflows/update.yml`) can be
+triggered manually from the GitHub Actions tab; it bumps Mathlib and the
+toolchain together and opens a PR if the build still passes. Locally:
 
 ```sh
-nix develop --command lean Main.lean
+lake update mathlib
+lake exe cache get
 ```
-
-## Running the project check
-
-The flake includes a check that compiles `Main.lean`:
-
-```sh
-nix flake check
-```
-
-## The proof
-
-`Main.lean` defines an integer as even when it equals `2 * k` for some integer
-`k`. For `-2`, the witness is `-1`, because `2 * -1 = -2`.
