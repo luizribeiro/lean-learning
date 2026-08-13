@@ -132,6 +132,42 @@ Then run a standardized `(3,8,27)` comparison, overriding the file's sample coun
   --rng-seed 20260813 --policy explore.policy --policy-greedy-samples 16
 ```
 
+### Policy evolution
+
+`tools/evolve.py` evolves policy files by querying the farm's `--policy-schema` interface, so its
+mutation bounds stay synchronized with the executable. For a small `(3,8,27)` evolution run:
+
+```sh
+python3 LeanLearning/Ramsey/tools/evolve.py \
+  --farm ./ramsey-farm --target 8 27 --chains 4096 --iters 256 --rounds 8 \
+  --population 12 --generations 20 --eval-seeds 3 \
+  --trial-timeout 600 --seed 7640891576956012809 \
+  --state LeanLearning/Ramsey/campaigns/r827-evolve/state.json \
+  --out-dir LeanLearning/Ramsey/campaigns/r827-evolve
+```
+
+Candidates are evaluated sequentially on the same requested number of RNG seeds. Fitness first
+minimizes the worst `best_exact` seen across those seeds, then minimizes the mean
+`first_round_at_best`. Each completed generation is saved atomically. Ctrl-C lets the current
+trial finish or reach `--trial-timeout`, whichever comes first, and saves partial-generation
+progress. State is also saved after every completed trial, and a timed-out candidate receives
+worst-possible fitness so the run can continue. `--seed` controls the evolution driver's own
+mutation and selection stream. Repeat the same command with `--resume` to continue:
+
+```sh
+python3 LeanLearning/Ramsey/tools/evolve.py \
+  --farm ./ramsey-farm --target 8 27 --chains 4096 --iters 256 --rounds 8 \
+  --population 12 --generations 20 --eval-seeds 3 \
+  --trial-timeout 600 --seed 7640891576956012809 \
+  --state LeanLearning/Ramsey/campaigns/r827-evolve/state.json \
+  --out-dir LeanLearning/Ramsey/campaigns/r827-evolve --resume
+```
+
+The intended workflow is to evolve on `(3,8,27)` with small budgets, inspect and promote
+`LeanLearning/Ramsey/campaigns/r827-evolve/best.policy`, then use `--policy best.policy` for long
+campaigns. Evolution outputs belong under the gitignored `LeanLearning/Ramsey/campaigns/`
+directory; summarize results worth preserving in `LeanLearning/Ramsey/CAMPAIGNS.md`.
+
 A bounded frontier demonstration with 32,768 chains, 2,048 iterations per round, and 64 rounds
 completed 4,294,967,296 chain-iterations in 211.475 seconds. It checked 1,158,892 GPU claims on
 the CPU, found no `(3,10,40)` witness, and reached best exact independence number 11: an honest

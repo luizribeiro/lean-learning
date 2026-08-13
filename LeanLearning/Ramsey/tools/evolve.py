@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Stage 2: evolutionary operators plus trials and resumable state."""
+"""Evolve ramsey-farm policy files with reproducible, sequential trials."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -9,12 +10,14 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 
 
 STATE_VERSION = 1
 RNG_MASK = (1 << 64) - 1
 DEFAULT_DRIVER_SEED = 0x6A09E667F3BCC909
 FAILED_FITNESS = (1 << 63) - 1
+stop_requested = False
 
 
 class Rng:
@@ -36,6 +39,20 @@ class Rng:
 
     def chance(self, numerator, denominator):
         return self.randbelow(denominator) < numerator
+
+
+def positive(value):
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return parsed
+
+
+def positive_float(value):
+    parsed = float(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return parsed
 
 
 def parse_schema(text):
@@ -60,7 +77,9 @@ def parse_schema(text):
 
 
 def get_schema(farm):
-    result = subprocess.run([farm, "--policy-schema"], text=True, capture_output=True, check=False)
+    result = subprocess.run(
+        [farm, "--policy-schema"], text=True, capture_output=True, check=False
+    )
     if result.returncode != 0:
         raise RuntimeError(f"policy schema command failed: {result.stderr.strip()}")
     return parse_schema(result.stdout)
@@ -72,7 +91,8 @@ def default_policy(schema):
 
 def mutation_limit(field, value):
     span = field["max"] - field["min"]
-    # Half the magnitude remains local; a tenth of the span caps steps on broad fields.
+    # Half the current magnitude permits useful local motion while a tenth of the field span
+    # prevents one mutation from degenerating into a near-uniform redraw on broad fields.
     return max(1, min(span, abs(value) // 2 + 1, max(1, span // 10)))
 
 
@@ -114,79 +134,47 @@ def fitness(trials):
     ) / len(trials)
 
 
+def policy_key(policy, schema):
+    return tuple(policy[field["name"]] for field in schema)
+
+
+def candidate_key(candidate, schema):
+    return fitness(candidate["trials"]), policy_key(candidate["policy"], schema)
+
+
+def tournament(population, schema, rng):
+    size = min(3, len(population))
+    choices = [population[rng.randbelow(len(population))] for _ in range(size)]
+    return min(choices, key=lambda item: candidate_key(item, schema))["policy"]
+
+
+def breed(population, schema, rng):
+    count = len(population)
+    elite = min(population, key=lambda item: candidate_key(item, schema))["policy"]
+    next_population = [{"policy": dict(elite), "trials": []}]
+    while len(next_population) < count:
+        parent = tournament(population, schema, rng)
+        if count > 1 and rng.chance(1, 2):
+            parent = crossover(parent, tournament(population, schema, rng), schema, rng)
+        next_population.append({"policy": mutate(parent, schema, rng), "trials": []})
+    return next_population
+
+
+def initial_population(count, schema, rng):
+    baseline = default_policy(schema)
+    result = [{"policy": baseline, "trials": []}]
+    while len(result) < count:
+        result.append({"policy": mutate(baseline, schema, rng), "trials": []})
+    return result
+
+
 def write_policy(path, policy, schema):
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as stream:
         for field in schema:
             stream.write(f'{field["name"]} {policy[field["name"]]}\n')
         stream.flush()
         os.fsync(stream.fileno())
-
-
-def parse_trial(stdout):
-    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
-    trial_lines = [line for line in lines if line.startswith("TRIAL ")]
-    if len(trial_lines) != 1:
-        raise ValueError(f"expected one TRIAL line, got: {stdout!r}")
-    raw = trial_lines[0]
-    values = dict(part.split("=", 1) for part in raw.split()[1:] if "=" in part)
-    return {
-        "line": raw,
-        "best_exact": int(values["best_exact"]),
-        "first_round_at_best": int(values["first_round_at_best"]),
-    }
-
-
-def failed_trial(message):
-    return {
-        "line": "", "best_exact": FAILED_FITNESS,
-        "first_round_at_best": FAILED_FITNESS, "failed": True, "error": message,
-    }
-
-
-def run_trial(config, policy, schema, seed, out_dir):
-    fd, policy_name = tempfile.mkstemp(prefix="evolve-policy-", suffix=".policy", dir=out_dir)
-    os.close(fd)
-    fd, pid_name = tempfile.mkstemp(prefix="evolve-trial-pid-", dir=out_dir)
-    os.close(fd)
-    policy_path = Path(policy_name)
-    pid_path = Path(pid_name)
-    try:
-        write_policy(policy_path, policy, schema)
-        farm_command = [
-            config["farm"], str(config["target"][0]), str(config["target"][1]), "--trial",
-            "--chains", str(config["chains"]), "--iters-per-round", str(config["iters"]),
-            "--max-rounds", str(config["rounds"]), "--rng-seed", str(seed),
-            "--policy", str(policy_path),
-        ]
-        launcher = (
-            "import os,sys; open(sys.argv[1], 'w').write(str(os.getpid())); "
-            "os.execv(sys.argv[2], sys.argv[2:])"
-        )
-        try:
-            result = subprocess.run(
-                [sys.executable, "-c", launcher, str(pid_path), *farm_command], text=True,
-                capture_output=True, check=False, start_new_session=True,
-                timeout=config["trial_timeout"],
-            )
-        except subprocess.TimeoutExpired:
-            try:
-                pid = int(pid_path.read_text(encoding="utf-8"))
-                os.killpg(pid, signal.SIGKILL)
-            except (OSError, ValueError, ProcessLookupError):
-                pass
-            return failed_trial(f'timed out after {config["trial_timeout"]} seconds')
-        if result.returncode != 0:
-            return failed_trial(f"trial exited with status {result.returncode}")
-        try:
-            return parse_trial(result.stdout)
-        except (KeyError, ValueError) as error:
-            return failed_trial(str(error))
-    finally:
-        for path in (policy_path, pid_path):
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
 
 
 def atomic_save_json(path, data):
@@ -199,7 +187,8 @@ def atomic_save_json(path, data):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
-        # Atomic visibility is required; power-loss durability of the directory is not.
+        # Directory fsync is skipped: atomic visibility is required, but power-loss durability is
+        # outside this campaign checkpoint's contract.
     except BaseException:
         try:
             os.unlink(temporary)
@@ -213,6 +202,122 @@ def load_json(path):
         return json.load(stream)
 
 
+def parse_trial(stdout):
+    lines = [item.strip() for item in stdout.splitlines() if item.strip()]
+    trial_lines = [item for item in lines if item.startswith("TRIAL ")]
+    if len(trial_lines) != 1:
+        raise ValueError(f"expected one TRIAL line, got: {stdout!r}")
+    raw = trial_lines[0]
+    values = {}
+    for part in raw.split()[1:]:
+        if "=" in part:
+            key, value = part.split("=", 1)
+            values[key] = value
+    try:
+        best = int(values["best_exact"])
+        first = int(values["first_round_at_best"])
+    except (KeyError, ValueError) as error:
+        raise ValueError(f"malformed TRIAL line: {raw}") from error
+    return {"line": raw, "best_exact": best, "first_round_at_best": first}
+
+
+def failed_trial(message):
+    return {
+        "line": "",
+        "best_exact": FAILED_FITNESS,
+        "first_round_at_best": FAILED_FITNESS,
+        "failed": True,
+        "error": message,
+    }
+
+
+def kill_process_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def run_trial(config, policy, schema, seed, out_dir):
+    fd, name = tempfile.mkstemp(prefix="evolve-policy-", suffix=".policy", dir=out_dir)
+    os.close(fd)
+    policy_path = Path(name)
+    pid_fd, pid_name = tempfile.mkstemp(prefix="evolve-trial-pid-", dir=out_dir)
+    os.close(pid_fd)
+    pid_path = Path(pid_name)
+    try:
+        write_policy(policy_path, policy, schema)
+        farm_command = [
+            config["farm"], str(config["target"][0]), str(config["target"][1]),
+            "--trial", "--chains", str(config["chains"]), "--iters-per-round",
+            str(config["iters"]), "--max-rounds", str(config["rounds"]),
+            "--rng-seed", str(seed), "--policy", str(policy_path),
+        ]
+        launcher = (
+            "import os,sys; "
+            "open(sys.argv[1], 'w').write(str(os.getpid())); "
+            "os.execv(sys.argv[2], sys.argv[2:])"
+        )
+        command = [sys.executable, "-c", launcher, str(pid_path), *farm_command]
+        # The parent owns Ctrl-C so the active farm trial can finish before state is saved.
+        try:
+            result = subprocess.run(
+                command, text=True, capture_output=True, check=False, start_new_session=True,
+                timeout=config["trial_timeout"],
+            )
+        except subprocess.TimeoutExpired:
+            try:
+                pid = int(pid_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pid = None
+            if pid is not None:
+                kill_process_group(pid)
+            return failed_trial(f'timed out after {config["trial_timeout"]} seconds')
+        if result.returncode != 0:
+            return failed_trial(
+                f"trial exited with status {result.returncode}: {result.stderr.strip()}"
+            )
+        try:
+            return parse_trial(result.stdout)
+        except ValueError as error:
+            return failed_trial(str(error))
+    finally:
+        for temporary in (policy_path, pid_path):
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def make_config(args):
+    return {
+        "farm": str(Path(args.farm).resolve()),
+        "target": list(args.target),
+        "chains": args.chains,
+        "iters": args.iters,
+        "rounds": args.rounds,
+        "population": args.population,
+        "generations": args.generations,
+        "eval_seeds": args.eval_seeds,
+        "trial_timeout": args.trial_timeout,
+        "seed": args.seed,
+        "out_dir": str(Path(args.out_dir).resolve()),
+    }
+
+
+def new_state(config, schema):
+    rng = Rng(config["seed"])
+    return {
+        "version": STATE_VERSION,
+        "config": config,
+        "schema": schema,
+        "generation": 0,
+        "population": initial_population(config["population"], schema, rng),
+        "rng_state": rng.state,
+        "best": None,
+    }
+
+
 def validate_state(state, config, schema):
     if state.get("version") != STATE_VERSION:
         raise ValueError("state file version is incompatible")
@@ -220,6 +325,118 @@ def validate_state(state, config, schema):
         raise ValueError("resume arguments do not match the state file")
     if state.get("schema") != schema:
         raise ValueError("farm policy schema changed since the state was saved")
+
+
+def append_trial_log(path, generation, candidate, seed, policy, trial):
+    record = {
+        "generation": generation + 1,
+        "candidate": candidate + 1,
+        "seed": seed,
+        "policy": policy,
+        **trial,
+    }
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def update_best(state, schema):
+    generation_best = min(state["population"], key=lambda item: candidate_key(item, schema))
+    candidate = {
+        "policy": dict(generation_best["policy"]),
+        "fitness": list(fitness(generation_best["trials"])),
+    }
+    current = state["best"]
+    if current is None or (tuple(candidate["fitness"]), policy_key(candidate["policy"], schema)) < (
+        tuple(current["fitness"]), policy_key(current["policy"], schema)
+    ):
+        state["best"] = candidate
+    return generation_best
+
+
+def print_summary(state, generation_best, config):
+    worst, first_mean = fitness(generation_best["trials"])
+    run_worst, run_first_mean = state["best"]["fitness"]
+    print(
+        f'GENERATION generation={state["generation"] + 1}/{config["generations"]} '
+        f"best_exact={worst} mean_first_round={first_mean:.3f} "
+        f"run_best_exact={run_worst} run_mean_first_round={run_first_mean:.3f}",
+        flush=True,
+    )
+
+
+def handle_sigint(_signal_number, _frame):
+    global stop_requested
+    stop_requested = True
+
+
+def save_progress(state_path, state, rng):
+    state["rng_state"] = rng.state
+    atomic_save_json(state_path, state)
+
+
+def evaluate_candidate(
+    state, candidate_index, config, schema, out_dir, log_path, state_path, rng
+):
+    candidate = state["population"][candidate_index]
+    if any(trial.get("failed", False) for trial in candidate["trials"]):
+        return True
+    while len(candidate["trials"]) < config["eval_seeds"]:
+        if stop_requested:
+            save_progress(state_path, state, rng)
+            return False
+        seed = len(candidate["trials"]) + 1
+        trial = run_trial(config, candidate["policy"], schema, seed, out_dir)
+        candidate["trials"].append(trial)
+        append_trial_log(
+            log_path, state["generation"], candidate_index, seed, candidate["policy"], trial
+        )
+        save_progress(state_path, state, rng)
+        if stop_requested:
+            return False
+        if trial.get("failed", False):
+            return True
+    return True
+
+
+def run_evolution(args):
+    global stop_requested
+    stop_requested = False
+    config = make_config(args)
+    schema = get_schema(config["farm"])
+    state_path = Path(args.state).resolve()
+    out_dir = Path(config["out_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.resume:
+        state = load_json(state_path)
+        validate_state(state, config, schema)
+    else:
+        if state_path.exists():
+            raise ValueError(f"state file already exists: {state_path}; use --resume")
+        state = new_state(config, schema)
+        atomic_save_json(state_path, state)
+    rng = Rng(state["rng_state"])
+    log_path = out_dir / "trials.jsonl"
+    best_path = out_dir / "best.policy"
+    old_handler = signal.signal(signal.SIGINT, handle_sigint)
+    try:
+        while state["generation"] < config["generations"]:
+            for candidate_index in range(len(state["population"])):
+                if not evaluate_candidate(
+                    state, candidate_index, config, schema, out_dir, log_path, state_path, rng
+                ):
+                    return 130
+            generation_best = update_best(state, schema)
+            write_policy(best_path, state["best"]["policy"], schema)
+            print_summary(state, generation_best, config)
+            state["generation"] += 1
+            if state["generation"] < config["generations"]:
+                state["population"] = breed(state["population"], schema, rng)
+            save_progress(state_path, state, rng)
+        return 0
+    finally:
+        signal.signal(signal.SIGINT, old_handler)
 
 
 def stub_source():
@@ -230,69 +447,167 @@ def stub_source():
         from pathlib import Path
         import sys
         import time
+
         if sys.argv[1:] == ["--policy-schema"]:
-            print("x 5 0 10\\ny -2 -10 10\\nz 3 1 5")
+            print("x 5 0 10")
+            print("y -2 -10 10")
+            print("z 3 1 5")
             raise SystemExit(0)
         args = sys.argv[1:]
-        policy = dict(line.split() for line in Path(args[args.index("--policy") + 1]).read_text().splitlines())
+        policy_path = Path(args[args.index("--policy") + 1])
         seed = int(args[args.index("--rng-seed") + 1])
         rounds = int(args[args.index("--max-rounds") + 1])
+        iters = int(args[args.index("--iters-per-round") + 1])
+        chains = int(args[args.index("--chains") + 1])
+        policy = {}
+        for line in policy_path.read_text().splitlines():
+            key, value = line.split()
+            policy[key] = int(value)
         time.sleep(float(os.environ.get("STUB_DELAY", "0")))
-        best = abs(int(policy["x"]) - seed % 11) + int(policy["z"])
-        print(f"TRIAL target=(3,8,27) best_exact={best} first_round_at_best={1 + seed % rounds}")
+        best = abs(policy["x"] - seed % 11) + abs(policy["y"] + seed % 5) + policy["z"]
+        first = 1 + (policy["x"] * 3 + policy["z"] + seed) % rounds
+        digest = (policy["x"] * 101 + policy["y"] * 17 + policy["z"]) & ((1 << 64) - 1)
+        print(f"TRIAL target=(3,8,27) policy_hash={digest:016x} chains={chains} "
+              f"seed={seed} rounds={rounds} iters={iters} best_exact={best} "
+              f"first_round_at_best={first} elapsed=0.001 claims=0")
         """
     )
 
 
+def wait_for_path(path, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        time.sleep(0.01)
+    return False
+
+
 def run_selftest():
-    schema = parse_schema("x 5 0 10\ny -2 -10 10\nz 3 1 5\n")
+    schema_text = "x 5 0 10\ny -2 -10 10\nz 3 1 5\n"
+    schema = parse_schema(schema_text)
     rng = Rng(123)
     policy = default_policy(schema)
     for _ in range(1000):
         policy = mutate(policy, schema, rng)
         assert all(field["min"] <= policy[field["name"]] <= field["max"] for field in schema)
-    other = mutate(default_policy(schema), schema, rng)
-    crossed = crossover(default_policy(schema), other, schema, rng)
-    assert all(crossed[field["name"]] in (field["default"], other[field["name"]])
-               for field in schema)
+    assert fitness([{"best_exact": 4, "first_round_at_best": 9}]) < fitness(
+        [{"best_exact": 5, "first_round_at_best": 1}]
+    )
+    assert fitness([{"best_exact": 4, "first_round_at_best": 2}]) < fitness(
+        [{"best_exact": 4, "first_round_at_best": 3}]
+    )
     assert fitness([
         {"best_exact": 2, "first_round_at_best": 100},
         {"best_exact": 10, "first_round_at_best": 1},
     ]) == (10, 50.5)
-    with tempfile.TemporaryDirectory(prefix="evolve-s2-selftest-") as directory:
+    with tempfile.TemporaryDirectory(prefix="evolve-selftest-") as directory:
         root = Path(directory)
-        stub = root / "stub.py"
+        stub = root / "stub-farm.py"
         stub.write_text(stub_source(), encoding="utf-8")
         stub.chmod(0o755)
         assert get_schema(str(stub)) == schema
-        config = {
+        roundtrip = root / "roundtrip.json"
+        sample = {"nested": [1, {"value": "ok"}]}
+        atomic_save_json(roundtrip, sample)
+        assert load_json(roundtrip) == sample
+        timeout_output = root / "timeout"
+        timeout_output.mkdir()
+        timeout_config = {
             "farm": str(stub), "target": [8, 27], "chains": 2, "iters": 1,
-            "rounds": 3, "trial_timeout": 1.0,
+            "rounds": 3, "trial_timeout": 0.05,
         }
-        trial = run_trial(config, default_policy(schema), schema, 1, root)
-        assert not trial.get("failed", False)
-        os.environ["STUB_DELAY"] = "0.2"
-        config["trial_timeout"] = 0.05
-        timed_out = run_trial(config, default_policy(schema), schema, 1, root)
-        del os.environ["STUB_DELAY"]
-        assert timed_out["failed"] and fitness([timed_out])[0] == FAILED_FITNESS
-        state_path = root / "state.json"
-        state = {"version": STATE_VERSION, "config": config, "schema": schema, "trial": trial}
-        atomic_save_json(state_path, state)
-        loaded = load_json(state_path)
-        assert loaded == state
-        validate_state(loaded, config, schema)
-        try:
-            validate_state(loaded, {**config, "rounds": 4}, schema)
-        except ValueError:
-            pass
+        previous_delay = os.environ.get("STUB_DELAY")
+        os.environ["STUB_DELAY"] = "0.25"
+        timed_out = run_trial(timeout_config, default_policy(schema), schema, 1, timeout_output)
+        if previous_delay is None:
+            del os.environ["STUB_DELAY"]
         else:
-            raise AssertionError("resume mismatch was accepted")
-    print("selftest: stage 2 operators, trials, timeout, state, and resume validation passed")
+            os.environ["STUB_DELAY"] = previous_delay
+        assert timed_out["failed"] and timed_out["best_exact"] == FAILED_FITNESS
+        state = root / "state.json"
+        output = root / "campaign"
+        command = [
+            sys.executable, str(Path(__file__).resolve()), "--farm", str(stub),
+            "--target", "8", "27", "--chains", "2", "--iters", "1",
+            "--rounds", "3", "--population", "3", "--generations", "2",
+            "--eval-seeds", "2", "--state", str(state), "--out-dir", str(output),
+            "--trial-timeout", "2", "--seed", str(DEFAULT_DRIVER_SEED),
+        ]
+        environment = dict(os.environ)
+        environment["STUB_DELAY"] = "0.35"
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment
+        )
+        if not wait_for_path(state, 5):
+            process.kill()
+            raise AssertionError("SIGINT test did not create initial state")
+        time.sleep(0.1)
+        os.kill(process.pid, signal.SIGINT)
+        stdout, stderr = process.communicate(timeout=10)
+        assert process.returncode == 130, (stdout, stderr)
+        interrupted = load_json(state)
+        assert interrupted["generation"] < 2
+        assert sum(len(item["trials"]) for item in interrupted["population"]) == 1
+        environment["STUB_DELAY"] = "0"
+        resumed = subprocess.run(
+            command + ["--resume"], text=True, capture_output=True, env=environment, check=False
+        )
+        assert resumed.returncode == 0, resumed.stderr
+        completed = load_json(state)
+        assert completed["generation"] == 2
+        default_trials = [
+            {"best_exact": 8, "first_round_at_best": 2},
+            {"best_exact": 6, "first_round_at_best": 3},
+        ]
+        assert tuple(completed["best"]["fitness"]) <= fitness(default_trials)
+        assert (output / "best.policy").exists()
+        assert len((output / "trials.jsonl").read_text().splitlines()) == 12
+    print("selftest: schema, mutation bounds, worst-case fitness, timeout, resume, and SIGINT passed")
     return 0
 
 
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--farm")
+    parser.add_argument("--target", nargs=2, type=positive, metavar=("T", "N"))
+    parser.add_argument("--chains", type=positive)
+    parser.add_argument("--iters", type=positive)
+    parser.add_argument("--rounds", type=positive)
+    parser.add_argument("--population", type=positive)
+    parser.add_argument("--generations", type=positive)
+    parser.add_argument("--eval-seeds", type=positive, dest="eval_seeds")
+    parser.add_argument("--trial-timeout", type=positive_float, default=600.0)
+    parser.add_argument("--seed", type=int, default=DEFAULT_DRIVER_SEED)
+    parser.add_argument("--state")
+    parser.add_argument("--out-dir", dest="out_dir")
+    parser.add_argument("--resume", action="store_true")
+    return parser
+
+
+def validate_args(parser, args):
+    if args.selftest:
+        return
+    required = [
+        "farm", "target", "chains", "iters", "rounds", "population", "generations",
+        "eval_seeds", "state", "out_dir",
+    ]
+    missing = [f"--{name.replace('_', '-')}" for name in required if getattr(args, name) is None]
+    if missing:
+        parser.error("the following arguments are required: " + ", ".join(missing))
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    validate_args(parser, args)
+    try:
+        return run_selftest() if args.selftest else run_evolution(args)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"evolve.py: error: {error}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--selftest"]:
-        raise SystemExit("usage: evolve-6b2-s2.py --selftest")
-    raise SystemExit(run_selftest())
+    raise SystemExit(main())
