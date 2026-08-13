@@ -1,3 +1,6 @@
 /.lake
 .direnv/
 result
+/ramsey-search
+/circulant-sweep
+/ramsey-farm
