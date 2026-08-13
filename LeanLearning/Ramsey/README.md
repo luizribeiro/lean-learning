@@ -149,8 +149,12 @@ written on every clean exit. `--resume` writes back to the loaded checkpoint unl
 path is supplied with `--checkpoint`.
 `--max-rounds` is the cumulative campaign limit, not a number of extra resumed rounds. On resume,
 `t`, `n`, `--chains`, `--iters-per-round`, and `--rng-seed` may be omitted and restored from the
-versioned header; explicitly supplied values must match. The file contains an ABI-stamped header
-and raw chain states, so incompatible versions and parameter mismatches are refused.
+versioned header; explicitly supplied values must match. The complete search policy is also
+persisted and restored. Any explicitly supplied policy key must match its checkpoint value, which
+prevents a resumed chain population from silently mixing policies. Policy-aware checkpoints use
+format version 2; older checkpoints are refused with an incompatibility message. The file contains
+an ABI-stamped header and raw chain states, so incompatible versions and parameter mismatches are
+refused.
 
 `--journal` is append-only and writes one flushed line for each strictly better exact finalist,
 including its cumulative round, chain-iteration count, exact independence number, and one-line

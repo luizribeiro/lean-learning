@@ -26,7 +26,7 @@
 enum {
     RECENT_FLIPS = 16,
     FINALISTS_PER_ROUND = 4,
-    CHECKPOINT_VERSION = 1,
+    CHECKPOINT_VERSION = 2,
     CHAIN_STATE_SIZE = 1632,
     /* 130 follows the conventional 128 + SIGINT exit-status encoding. */
     INTERRUPTED_EXIT = 130
@@ -176,7 +176,7 @@ typedef struct {
     uint32_t checkpoint_every;
     uint32_t best_sampled;
     uint32_t best_exact;
-    /* Reserved zero space lets a future format version add a small header flag. */
+    Policy policy;
     uint32_t reserved;
     uint64_t rng_seed;
     uint64_t completed_rounds;
@@ -457,6 +457,15 @@ static bool policy_valid(const Policy *policy, bool report) {
     return true;
 }
 
+static bool policies_match_masked(const Policy *left, const Policy *right, uint32_t mask) {
+    for (size_t i = 0; i < POLICY_FIELD_COUNT; ++i) {
+        if ((mask & POLICY_MASK(i)) != 0 &&
+            policy_field_value(left, &POLICY_FIELD_TABLE[i]) !=
+            policy_field_value(right, &POLICY_FIELD_TABLE[i])) return false;
+    }
+    return true;
+}
+
 static void handle_sigint(int signal_number) {
     (void)signal_number;
     if (interrupt_count != 0) {
@@ -515,6 +524,7 @@ static CheckpointHeader make_checkpoint_header(const Options *options,
     header.checkpoint_every = options->checkpoint_every;
     header.best_sampled = (uint32_t)result->best_sampled;
     header.best_exact = (uint32_t)result->best_exact;
+    header.policy = options->policy;
     header.rng_seed = options->rng_seed;
     header.completed_rounds = result->rounds;
     header.chain_iterations = result->chain_iterations;
@@ -556,14 +566,22 @@ static bool write_checkpoint(const char *path, const Options *options,
 
 static bool validate_checkpoint_header(const CheckpointHeader *header, off_t file_size,
                                        bool report) {
-    bool identity = memcmp(header->magic, CHECKPOINT_MAGIC, sizeof(header->magic)) == 0 &&
-                    header->version == CHECKPOINT_VERSION &&
+    bool magic = memcmp(header->magic, CHECKPOINT_MAGIC, sizeof(header->magic)) == 0;
+    if (magic && header->version != CHECKPOINT_VERSION) {
+        if (report) {
+            fprintf(stderr, "checkpoint version %u is incompatible; expected policy-aware "
+                            "version %u\n", header->version, CHECKPOINT_VERSION);
+        }
+        return false;
+    }
+    bool identity = magic && header->version == CHECKPOINT_VERSION &&
                     header->header_size == sizeof(*header) &&
                     header->chain_state_size == CHAIN_STATE_SIZE;
     bool bounds = header->n >= 2 && header->n <= MAX_VERTICES &&
                   header->t >= 2 && header->t <= header->n && header->chain_count != 0 &&
                   header->iterations_per_round != 0 && header->checkpoint_every != 0 &&
-                  header->completed_rounds <= UINT32_MAX;
+                  header->completed_rounds <= UINT32_MAX &&
+                  policy_valid(&header->policy, false);
     uint64_t expected = sizeof(*header) +
                         (uint64_t)header->chain_count * header->chain_state_size;
     if (!identity || !bounds || expected != (uint64_t)file_size) {
@@ -582,7 +600,9 @@ static bool apply_checkpoint_options(const CheckpointHeader *header, Options *op
                      options->iterations_per_round != header->iterations_per_round) ||
                     (options->seed_explicit && options->rng_seed != header->rng_seed) ||
                     (options->checkpoint_every_explicit &&
-                     options->checkpoint_every != header->checkpoint_every);
+                     options->checkpoint_every != header->checkpoint_every) ||
+                    !policies_match_masked(&options->policy, &header->policy,
+                                           options->policy_explicit_mask);
     if (mismatch) {
         if (report) fprintf(stderr, "checkpoint parameters do not match the CLI\n");
         return false;
@@ -593,6 +613,7 @@ static bool apply_checkpoint_options(const CheckpointHeader *header, Options *op
     options->iterations_per_round = header->iterations_per_round;
     options->rng_seed = header->rng_seed;
     options->checkpoint_every = header->checkpoint_every;
+    options->policy = header->policy;
     if (!options->max_rounds_explicit) options->max_rounds = header->target_max_rounds;
     if ((uint64_t)options->max_rounds < header->completed_rounds) {
         if (report) fprintf(stderr, "--max-rounds is below the checkpoint's completed rounds\n");
@@ -1085,22 +1106,25 @@ static bool farm_summaries_equal(const FarmResult *left, const FarmResult *right
 
 static bool checkpoint_rejection_selftest(const CheckpointData *valid,
                                           const Options *expected) {
-    char paths[3][64];
-    for (int i = 0; i < 3; ++i) {
+    char paths[4][64];
+    for (int i = 0; i < 4; ++i) {
         if (!make_temporary_path(paths[i]) ||
             !write_checkpoint_image(paths[i], &valid->header, valid->states)) return false;
     }
     uint8_t wrong_magic = (uint8_t)'X';
     uint32_t wrong_size = CHAIN_STATE_SIZE + 1;
     uint32_t wrong_n = valid->header.n + 1;
+    uint32_t old_version = CHECKPOINT_VERSION - 1;
     bool patched = patch_checkpoint(paths[0], offsetof(CheckpointHeader, magic),
                                     &wrong_magic, sizeof(wrong_magic)) &&
                    patch_checkpoint(paths[1], offsetof(CheckpointHeader, chain_state_size),
                                     &wrong_size, sizeof(wrong_size)) &&
                    patch_checkpoint(paths[2], offsetof(CheckpointHeader, n),
-                                    &wrong_n, sizeof(wrong_n));
+                                    &wrong_n, sizeof(wrong_n)) &&
+                   patch_checkpoint(paths[3], offsetof(CheckpointHeader, version),
+                                    &old_version, sizeof(old_version));
     bool rejected = patched;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         Options options = *expected;
         CheckpointData bad = {0};
         if (load_checkpoint(paths[i], &options, &bad, false)) rejected = false;
@@ -1235,14 +1259,23 @@ static bool deterministic_resume_selftest(const MetalFarm *farm, uint64_t seed) 
                      memcmp(straight_data.states, resumed_data.states, bytes) == 0 &&
                      farm_summaries_equal(&straight, &resumed);
     bool rejected = ok && checkpoint_rejection_selftest(&straight_data, &base);
+    Options conflict = base;
+    conflict.policy.add_bias += 1;
+    conflict.policy_explicit_mask = POLICY_MASK(POLICY_INDEX_ADD_BIAS);
+    CheckpointData conflict_data = {0};
+    bool policy_conflict_rejected = ok &&
+        !load_checkpoint(straight_path, &conflict, &conflict_data, false);
+    free(conflict_data.states);
     free(straight_data.states);
     free(resumed_data.states);
     (void)unlink(straight_path);
     (void)unlink(split_path);
-    if (!identical || !rejected) return false;
+    if (!identical || !rejected || !policy_conflict_rejected) return false;
     printf("selftest: straight and checkpoint/resume chain buffers are byte-identical\n");
     printf("selftest: checkpoint/resume cumulative summaries agree\n");
     printf("selftest: refused checkpoints with wrong magic, struct size, and n\n");
+    printf("selftest: refused an old-version checkpoint after the policy format bump\n");
+    printf("selftest: checkpoint restored its policy and rejected an explicit conflict\n");
     return true;
 }
 
