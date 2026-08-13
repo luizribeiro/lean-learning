@@ -13,12 +13,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { MAX_VERTICES = 64 };
-
-typedef struct {
-    int n;
-    uint64_t rows[MAX_VERTICES];
-} Graph;
+#include "ramsey_common.h"
 
 typedef struct {
     uint64_t graph_cliques;
@@ -38,6 +33,7 @@ typedef struct {
     uint64_t s_weight;
     uint64_t t_weight;
     const char *seed_file;
+    bool triangle_free_hunt;
 } Options;
 
 typedef struct {
@@ -50,6 +46,8 @@ typedef struct {
     uint64_t iterations;
     uint64_t best_iteration;
     uint64_t best_restart;
+    uint64_t tabu_reversals;
+    int best_sample_independence;
     bool found;
 } SearchResult;
 
@@ -67,8 +65,30 @@ typedef struct {
     bool found;
 } Move;
 
-static uint64_t full_mask(int n) {
-    return n == 64 ? UINT64_MAX : (UINT64_C(1) << n) - 1;
+typedef struct {
+    uint64_t vertices;
+    int size;
+} IndependentSet;
+
+typedef struct {
+    int u;
+    int v;
+    bool add;
+    double score;
+    bool found;
+} TriangleFreeMove;
+
+static uint64_t tabu_expiry(uint64_t tabu_until[MAX_VERTICES][MAX_VERTICES], int u, int v) {
+    int low = u < v ? u : v;
+    int high = u < v ? v : u;
+    return tabu_until[low][high];
+}
+
+static void set_tabu_expiry(uint64_t tabu_until[MAX_VERTICES][MAX_VERTICES], int u, int v,
+                            uint64_t expiry) {
+    int low = u < v ? u : v;
+    int high = u < v ? v : u;
+    tabu_until[low][high] = expiry;
 }
 
 static Rng make_rng(uint64_t seed) {
@@ -89,38 +109,6 @@ static double rng_unit(Rng *rng) {
     return (double)(rng_next(rng) >> 11) * (1.0 / 9007199254740992.0);
 }
 
-static uint64_t neighbors(const Graph *graph, int vertex, bool complement) {
-    uint64_t mask = graph->rows[vertex];
-    if (complement) {
-        mask = ~mask;
-    }
-    return mask & full_mask(graph->n) & ~(UINT64_C(1) << vertex);
-}
-
-static uint64_t count_cliques_mask(const Graph *graph, uint64_t candidates, int size,
-                                   bool complement) {
-    uint64_t count = 0;
-
-    if (size == 0) {
-        return 1;
-    }
-    if (__builtin_popcountll(candidates) < size) {
-        return 0;
-    }
-    while (candidates != 0) {
-        /* Removing the lowest candidate before recursion gives every clique one ordering. */
-        int vertex = __builtin_ctzll(candidates);
-        candidates &= candidates - 1;
-        count += count_cliques_mask(graph, candidates & neighbors(graph, vertex, complement),
-                                    size - 1, complement);
-    }
-    return count;
-}
-
-static uint64_t count_cliques(const Graph *graph, int size, bool complement) {
-    return count_cliques_mask(graph, full_mask(graph->n), size, complement);
-}
-
 static Objective objective(const Graph *graph, int s, int t) {
     Objective value;
     value.graph_cliques = count_cliques(graph, s, false);
@@ -134,7 +122,8 @@ static uint64_t weighted_objective(Objective value, const Options *options) {
 }
 
 static int64_t edge_delta(const Graph *graph, int u, int v, int size, bool complement) {
-    uint64_t common = neighbors(graph, u, complement) & neighbors(graph, v, complement);
+    uint64_t common = graph_neighbors(graph, u, complement) &
+                      graph_neighbors(graph, v, complement);
     /* XOR with complement selects whether flipping removes or creates relation cliques. */
     bool relation_has_edge = ((graph->rows[u] >> v) & UINT64_C(1)) != (uint64_t)complement;
     uint64_t containing = count_cliques_mask(graph, common, size - 2, complement);
@@ -198,40 +187,6 @@ static uint64_t brute_count_cliques(const Graph *graph, int size, bool complemen
         count += clique ? 1 : 0;
     }
     return count;
-}
-
-static bool parse_u64(const char *text, uint64_t *value) {
-    const char *first = text;
-    char *end = NULL;
-    while (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' ||
-           *first == '\f' || *first == '\v') {
-        ++first;
-    }
-    if (*first == '-') {
-        fprintf(stderr, "invalid unsigned integer: %s\n", text);
-        return false;
-    }
-    errno = 0;
-    unsigned long long parsed = strtoull(text, &end, 10);
-    if (errno != 0 || end == text || *end != '\0') {
-        fprintf(stderr, "invalid unsigned integer: %s\n", text);
-        return false;
-    }
-    *value = (uint64_t)parsed;
-    return true;
-}
-
-static bool parse_int(const char *text, int *value) {
-    uint64_t parsed;
-    if (!parse_u64(text, &parsed)) {
-        return false;
-    }
-    if (parsed > INT_MAX) {
-        fprintf(stderr, "value out of range: %s\n", text);
-        return false;
-    }
-    *value = (int)parsed;
-    return true;
 }
 
 static bool parse_double(const char *text, double *value) {
@@ -324,15 +279,6 @@ static bool load_upper_rows(const char *path, int n, Graph *graph) {
     return true;
 }
 
-static void print_upper_rows(const Graph *graph) {
-    printf("[");
-    for (int u = 0; u < graph->n; ++u) {
-        uint64_t lower_and_diagonal = u == 63 ? UINT64_MAX : (UINT64_C(1) << (u + 1)) - 1;
-        uint64_t row = graph->rows[u] & ~lower_and_diagonal;
-        printf("%" PRIu64 "%s", row, u + 1 == graph->n ? "]\n" : ",\n ");
-    }
-}
-
 static Graph paley_seventeen(void) {
     Graph graph = {.n = 17, .rows = {0}};
     bool residue[17] = {false};
@@ -411,7 +357,7 @@ static Move select_best_move(const Graph *graph, Objective current, const Option
                 .complement_cliques =
                     (uint64_t)((int64_t)current.complement_cliques + t_delta)};
             uint64_t next_weighted = weighted_objective(next, options);
-            if (tabu_until[u][v] > iteration && next_weighted >= global_best) {
+            if (tabu_expiry(tabu_until, u, v) > iteration && next_weighted >= global_best) {
                 continue;
             }
             double score = (double)next_weighted + options->temperature * rng_unit(rng);
@@ -478,7 +424,8 @@ static SearchResult tabu_search(const Options *options, const Graph *seed_graph)
             uint64_t jitter = options->tabu_tenure == 0
                                   ? 0
                                   : rng_next(&rng) % (options->tabu_tenure / 2 + 1);
-            tabu_until[move.u][move.v] = iteration + options->tabu_tenure + jitter + 1;
+            set_tabu_expiry(tabu_until, move.u, move.v,
+                            iteration + options->tabu_tenure + jitter + 1);
             ++result.iterations;
             if (record_best_and_check_found(&result, &graph, current, options, restart,
                                             &global_best)) {
@@ -489,6 +436,363 @@ static SearchResult tabu_search(const Options *options, const Graph *seed_graph)
     return result;
 }
 
+static int previous_triangle_ramsey(int t) {
+    static const int values[] = {0, 0, 0, 6, 9, 14, 18, 23, 28, 36};
+    return t >= 1 && t <= 10 ? values[t - 1] : 0;
+}
+
+static void degree_window(int t, int n, int *minimum, int *maximum) {
+    int previous = previous_triangle_ramsey(t);
+    *minimum = previous == 0 ? 0 : n - previous;
+    if (*minimum < 0) {
+        *minimum = 0;
+    }
+    *maximum = t - 1 < n - 1 ? t - 1 : n - 1;
+}
+
+static int graph_degree(const Graph *graph, int vertex) {
+    return __builtin_popcountll(graph->rows[vertex]);
+}
+
+static int degree_penalty_value(int degree, int minimum, int maximum) {
+    if (degree < minimum) {
+        int deficit = minimum - degree;
+        return deficit * deficit;
+    }
+    if (degree > maximum) {
+        int excess = degree - maximum;
+        return excess * excess;
+    }
+    return 0;
+}
+
+static int edge_degree_penalty_delta(const Graph *graph, int u, int v, bool add,
+                                     int minimum, int maximum) {
+    int u_degree = graph_degree(graph, u);
+    int v_degree = graph_degree(graph, v);
+    int change = add ? 1 : -1;
+    return degree_penalty_value(u_degree + change, minimum, maximum) -
+           degree_penalty_value(u_degree, minimum, maximum) +
+           degree_penalty_value(v_degree + change, minimum, maximum) -
+           degree_penalty_value(v_degree, minimum, maximum);
+}
+
+static int random_set_vertex(uint64_t set, Rng *rng) {
+    int rank = (int)(rng_next(rng) % (uint64_t)__builtin_popcountll(set));
+    while (rank-- > 0) {
+        set &= set - 1;
+    }
+    return __builtin_ctzll(set);
+}
+
+static IndependentSet augment_independent_set(const Graph *graph, IndependentSet independent) {
+    /* A 1-for-2 augmenting swap replaces one chosen vertex by two compatible vertices. */
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        uint64_t chosen = independent.vertices;
+        while (chosen != 0 && !changed) {
+            int removed = __builtin_ctzll(chosen);
+            uint64_t base = independent.vertices & ~(UINT64_C(1) << removed);
+            uint64_t available = full_mask(graph->n) & ~base;
+            uint64_t scan = base;
+            while (scan != 0) {
+                int vertex = __builtin_ctzll(scan);
+                available &= ~graph->rows[vertex];
+                scan &= scan - 1;
+            }
+            available &= ~(UINT64_C(1) << removed);
+            uint64_t firsts = available;
+            while (firsts != 0) {
+                int first = __builtin_ctzll(firsts);
+                uint64_t lower = first == 63 ? UINT64_MAX
+                                             : (UINT64_C(1) << (first + 1)) - 1;
+                uint64_t seconds = available & ~graph->rows[first] & ~lower;
+                if (seconds != 0) {
+                    int second = __builtin_ctzll(seconds);
+                    independent.vertices = base | (UINT64_C(1) << first) |
+                                           (UINT64_C(1) << second);
+                    ++independent.size;
+                    changed = true;
+                    break;
+                }
+                firsts &= firsts - 1;
+            }
+            chosen &= chosen - 1;
+        }
+    }
+    return independent;
+}
+
+static IndependentSet sample_independent_set(const Graph *graph, Rng *rng) {
+    IndependentSet independent = {.vertices = 0, .size = 0};
+    uint64_t candidates = full_mask(graph->n);
+    while (candidates != 0) {
+        int vertex = random_set_vertex(candidates, rng);
+        independent.vertices |= UINT64_C(1) << vertex;
+        ++independent.size;
+        candidates &= ~graph->rows[vertex] & ~(UINT64_C(1) << vertex);
+    }
+    return augment_independent_set(graph, independent);
+}
+
+static IndependentSet largest_sampled_independent_set(const Graph *graph, int samples, Rng *rng) {
+    IndependentSet best = {0};
+    for (int sample = 0; sample < samples; ++sample) {
+        IndependentSet current = sample_independent_set(graph, rng);
+        if (current.size > best.size) {
+            best = current;
+        }
+    }
+    return best;
+}
+
+static Graph random_triangle_free_graph(int n, int t, Rng *rng) {
+    Graph graph = {.n = n, .rows = {0}};
+    int minimum;
+    int maximum;
+    degree_window(t, n, &minimum, &maximum);
+    int target = (minimum + maximum + 1) / 2;
+    /* The n*n*30 growth budget was tuned empirically for the current target sizes. */
+    for (int pass = 0; pass < n * n * 30; ++pass) {
+        VertexPair pair = random_vertex_pair(n, rng);
+        if (((graph.rows[pair.u] >> pair.v) & 1) != 0 ||
+            (graph.rows[pair.u] & graph.rows[pair.v]) != 0) {
+            continue;
+        }
+        int du = graph_degree(&graph, pair.u);
+        int dv = graph_degree(&graph, pair.v);
+        if (du >= maximum || dv >= maximum) {
+            continue;
+        }
+        if (du < target || dv < target || (rng_next(rng) & 7) == 0) {
+            flip_edge(&graph, pair.u, pair.v);
+        }
+    }
+    return graph;
+}
+
+static TriangleFreeMove select_triangle_free_move(
+    const Graph *graph, uint64_t violation, int minimum, int maximum,
+    uint64_t tabu_until[MAX_VERTICES][MAX_VERTICES], uint64_t iteration, Rng *rng,
+    double temperature) {
+    TriangleFreeMove best = {.found = false};
+    uint64_t left = violation;
+    while (left != 0) {
+        int u = __builtin_ctzll(left);
+        left &= left - 1;
+        uint64_t right = left;
+        while (right != 0) {
+            int v = __builtin_ctzll(right);
+            right &= right - 1;
+            uint64_t common = graph->rows[u] & graph->rows[v];
+            if (common == 0) {
+                /* The -20 addition bias was tuned empirically to favor direct repairs. */
+                double score = -20.0 + edge_degree_penalty_delta(graph, u, v, true,
+                                                                  minimum, maximum) +
+                               temperature * rng_unit(rng);
+                if (tabu_expiry(tabu_until, u, v) <= iteration &&
+                    (!best.found || score < best.score)) {
+                    best = (TriangleFreeMove){u, v, true, score, true};
+                }
+                continue;
+            }
+            while (common != 0) {
+                int blocker = __builtin_ctzll(common);
+                common &= common - 1;
+                int endpoints[2] = {u, v};
+                for (int side = 0; side < 2; ++side) {
+                    int endpoint = endpoints[side];
+                    /* The 4.0 removal bias was tuned empirically to avoid excessive deletions. */
+                    double score = 4.0 +
+                                   edge_degree_penalty_delta(graph, endpoint, blocker, false,
+                                                             minimum, maximum) +
+                                   temperature * rng_unit(rng);
+                    if (tabu_expiry(tabu_until, endpoint, blocker) <= iteration &&
+                        (!best.found || score < best.score)) {
+                        best = (TriangleFreeMove){endpoint, blocker, false, score, true};
+                    }
+                }
+            }
+        }
+    }
+    return best;
+}
+
+static bool exact_triangle_free_check(const Graph *graph, int t, uint64_t *violation) {
+    *violation = 0;
+    if (has_clique(graph, 3, false)) {
+        return false;
+    }
+    return !find_clique_mask(graph, full_mask(graph->n), t, true, violation);
+}
+
+static bool exact_triangle_free_witness(const Graph *graph, int t) {
+    uint64_t violation = 0;
+    return exact_triangle_free_check(graph, t, &violation);
+}
+
+static int exact_independence_number(const Graph *graph, int lower_bound) {
+    int independence = lower_bound;
+    while (independence < graph->n) {
+        uint64_t witness = 0;
+        if (!find_clique_mask(graph, full_mask(graph->n), independence + 1, true, &witness)) {
+            break;
+        }
+        ++independence;
+    }
+    return independence;
+}
+
+static SearchResult triangle_free_search(const Options *options) {
+    Rng rng = make_rng(options->rng_seed);
+    SearchResult result = {.best_sample_independence = options->n + 1};
+    int minimum;
+    int maximum;
+    degree_window(options->t, options->n, &minimum, &maximum);
+
+    for (uint64_t restart = 0; restart < options->restarts; ++restart) {
+        Graph graph = random_triangle_free_graph(options->n, options->t, &rng);
+        uint64_t tabu_until[MAX_VERTICES][MAX_VERTICES] = {{0}};
+        uint64_t last_flip_plus_one[MAX_VERTICES][MAX_VERTICES] = {{0}};
+        uint64_t last_improvement = 0;
+        for (uint64_t local = 0;; ++local) {
+            /* Twenty-four samples was tuned empirically to balance discovery and repair cost. */
+            IndependentSet independent = largest_sampled_independent_set(&graph, 24, &rng);
+            if (independent.size < result.best_sample_independence) {
+                result.best_sample_independence = independent.size;
+                result.best_graph = graph;
+                result.best_iteration = result.iterations;
+                result.best_restart = restart;
+                last_improvement = local;
+                printf("best sampled independence=%d restart=%" PRIu64 " iteration=%" PRIu64
+                       " degree-window=[%d,%d]\n",
+                       independent.size, restart, result.iterations, minimum, maximum);
+                fflush(stdout);
+            }
+            if (independent.size < options->t) {
+                uint64_t exact_violation = 0;
+                if (exact_triangle_free_check(&graph, options->t, &exact_violation)) {
+                    result.best_graph = graph;
+                    result.best_iteration = result.iterations;
+                    result.best_restart = restart;
+                    result.found = true;
+                    return result;
+                }
+                if (exact_violation != 0) {
+                    independent.vertices = exact_violation;
+                    independent.size = options->t;
+                }
+            }
+            if (local >= options->max_iters) {
+                break;
+            }
+            TriangleFreeMove move = select_triangle_free_move(
+                &graph, independent.vertices, minimum, maximum, tabu_until, result.iterations,
+                &rng, options->temperature);
+            /* The 5000-move stall cutoff was tuned empirically to favor fresh restarts. */
+            if (!move.found || local - last_improvement > 5000) {
+                break;
+            }
+            int low = move.u < move.v ? move.u : move.v;
+            int high = move.u < move.v ? move.v : move.u;
+            if (last_flip_plus_one[low][high] != 0 &&
+                result.iterations - (last_flip_plus_one[low][high] - 1) <=
+                    options->tabu_tenure) {
+                ++result.tabu_reversals;
+            }
+            flip_edge(&graph, move.u, move.v);
+            uint64_t jitter = options->tabu_tenure == 0
+                                  ? 0
+                                  : rng_next(&rng) % (options->tabu_tenure / 2 + 1);
+            set_tabu_expiry(tabu_until, move.u, move.v,
+                            result.iterations + options->tabu_tenure + jitter + 1);
+            last_flip_plus_one[low][high] = result.iterations + 1;
+            ++result.iterations;
+        }
+    }
+    return result;
+}
+
+static bool mask_is_clique(const Graph *graph, uint64_t mask, bool complement) {
+    uint64_t left = mask;
+    while (left != 0) {
+        int u = __builtin_ctzll(left);
+        left &= left - 1;
+        uint64_t right = left;
+        while (right != 0) {
+            int v = __builtin_ctzll(right);
+            right &= right - 1;
+            bool edge = ((graph->rows[u] >> v) & UINT64_C(1)) != 0;
+            if ((complement && edge) || (!complement && !edge)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool degree_window_selftest(void) {
+    const int targets[][4] = {{8, 27, 4, 7}, {9, 35, 7, 8},
+                             {10, 39, 3, 9}, {10, 40, 4, 9}};
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+        int minimum;
+        int maximum;
+        degree_window(targets[i][0], targets[i][1], &minimum, &maximum);
+        if (minimum != targets[i][2] || maximum != targets[i][3]) {
+            fprintf(stderr, "selftest degree window mismatch for (3,%d,%d)\n",
+                    targets[i][0], targets[i][1]);
+            return false;
+        }
+    }
+    printf("selftest: four triangle-free degree windows passed\n");
+    return true;
+}
+
+static bool sampler_selftest(Rng *rng) {
+    for (int trial = 0; trial < 200; ++trial) {
+        int n = 4 + (int)(rng_next(rng) % 9);
+        Graph graph = random_graph(n, rng);
+        IndependentSet sampled = sample_independent_set(&graph, rng);
+        int vertex = (int)(rng_next(rng) % (uint64_t)n);
+        IndependentSet base = {.vertices = UINT64_C(1) << vertex, .size = 1};
+        IndependentSet augmented = augment_independent_set(&graph, base);
+        IndependentSet sets[2] = {sampled, augmented};
+        for (int i = 0; i < 2; ++i) {
+            if (sets[i].size != __builtin_popcountll(sets[i].vertices) ||
+                !mask_is_clique(&graph, sets[i].vertices, true)) {
+                fprintf(stderr, "selftest independent-set sampler mismatch at trial %d\n", trial);
+                return false;
+            }
+        }
+    }
+    printf("selftest: 200 sampler and 1-for-2 augmentation checks passed\n");
+    return true;
+}
+
+static bool find_clique_selftest(Rng *rng) {
+    for (int trial = 0; trial < 300; ++trial) {
+        int n = 3 + (int)(rng_next(rng) % 10);
+        Graph graph = random_graph(n, rng);
+        int maximum = n < 6 ? n : 6;
+        int size = 1 + (int)(rng_next(rng) % (uint64_t)maximum);
+        for (int orientation = 0; orientation < 2; ++orientation) {
+            bool complement = orientation != 0;
+            uint64_t witness = 0;
+            bool found = find_clique_mask(&graph, full_mask(n), size, complement, &witness);
+            bool brute = brute_count_cliques(&graph, size, complement) != 0;
+            if (found != brute ||
+                (found && (__builtin_popcountll(witness) != size ||
+                           !mask_is_clique(&graph, witness, complement)))) {
+                fprintf(stderr, "selftest find-first mismatch at trial %d\n", trial);
+                return false;
+            }
+        }
+    }
+    printf("selftest: 300 differential find-first checks passed in both orientations\n");
+    return true;
+}
+
 static bool run_selftest(const char *seed_file, uint64_t seed) {
     if (seed_file == NULL) {
         fprintf(stderr, "--selftest requires --seed-file with the R(5,5,42) certificate\n");
@@ -496,6 +800,9 @@ static bool run_selftest(const char *seed_file, uint64_t seed) {
     }
     Rng rng = make_rng(seed);
     if (!randomized_count_selftest(&rng)) {
+        return false;
+    }
+    if (!degree_window_selftest() || !sampler_selftest(&rng) || !find_clique_selftest(&rng)) {
         return false;
     }
     Options weighted = {.s_weight = 3, .t_weight = 5};
@@ -516,6 +823,38 @@ static bool run_selftest(const char *seed_file, uint64_t seed) {
         return false;
     }
     printf("selftest: random-start (3,3,5) search found a witness\n");
+
+    Options triangle_search = {.s = 3, .t = 5, .n = 13, .restarts = 20,
+                               .max_iters = 10000, .rng_seed = seed, .tabu_tenure = 5,
+                               .temperature = 0.3, .s_weight = 1, .t_weight = 1,
+                               .triangle_free_hunt = true};
+    SearchResult triangle_result = triangle_free_search(&triangle_search);
+    if (!triangle_result.found || triangle_result.tabu_reversals != 0 ||
+        !exact_triangle_free_witness(&triangle_result.best_graph, 5)) {
+        fprintf(stderr, "selftest triangle-free random-start (3,5,13) search failed\n");
+        return false;
+    }
+    printf("selftest: triangle-free random-start (3,5,13) search found an exact witness\n");
+    triangle_search = (Options){.s = 3, .t = 6, .n = 17, .restarts = 40,
+                                .max_iters = 20000, .rng_seed = seed + 1, .tabu_tenure = 7,
+                                .temperature = 0.3, .s_weight = 1, .t_weight = 1,
+                                .triangle_free_hunt = true};
+    triangle_result = triangle_free_search(&triangle_search);
+    if (!triangle_result.found || triangle_result.tabu_reversals != 0 ||
+        !exact_triangle_free_witness(&triangle_result.best_graph, 6)) {
+        fprintf(stderr, "selftest triangle-free random-start (3,6,17) search failed\n");
+        return false;
+    }
+    printf("selftest: triangle-free random-start (3,6,17) search found an exact witness\n");
+    printf("selftest: canonical tabu tracking prevented all within-tenure reversals\n");
+    triangle_search.max_iters = 0;
+    triangle_search.restarts = 1;
+    triangle_result = triangle_free_search(&triangle_search);
+    if (triangle_result.best_graph.n != 17 || triangle_result.best_sample_independence > 17) {
+        fprintf(stderr, "selftest triangle-free zero-iteration evaluation failed\n");
+        return false;
+    }
+    printf("selftest: triangle-free zero-iteration initial evaluation passed\n");
 
     Graph paley = paley_seventeen();
     Objective paley_objective = objective(&paley, 4, 4);
@@ -539,16 +878,14 @@ static bool run_selftest(const char *seed_file, uint64_t seed) {
     return true;
 }
 
-static double elapsed_seconds(struct timespec start, struct timespec end) {
-    return (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
-}
-
 static void usage(FILE *stream) {
     fprintf(stream,
             "usage: ramsey-search s t n [--seed-file rows.txt] [--restarts N] "
             "[--max-iters N] [--rng-seed N]\n"
             "       [--tabu-tenure N] [--temperature X] [--seed-perturb N] "
             "[--s-weight N] [--t-weight N]\n"
+            "       ramsey-search 3 t n --triangle-free-hunt [--restarts N] "
+            "[--max-iters N] [--rng-seed N]\n"
             "       ramsey-search --selftest --seed-file rows.txt [--rng-seed N]\n");
 }
 
@@ -574,7 +911,8 @@ int main(int argc, char **argv) {
                        .temperature = 0.15,
                        .s_weight = 1,
                        .t_weight = 1,
-                       .seed_file = NULL};
+                       .seed_file = NULL,
+                       .triangle_free_hunt = false};
     int first_option;
     if (selftest) {
         first_option = 2;
@@ -608,6 +946,8 @@ int main(int argc, char **argv) {
             if (!option_value(argc, argv, &i, &value) || !parse_u64(value, &options.s_weight)) return 2;
         } else if (strcmp(argv[i], "--t-weight") == 0) {
             if (!option_value(argc, argv, &i, &value) || !parse_u64(value, &options.t_weight)) return 2;
+        } else if (strcmp(argv[i], "--triangle-free-hunt") == 0) {
+            options.triangle_free_hunt = true;
         } else {
             fprintf(stderr, "unknown option: %s\n", argv[i]);
             usage(stderr);
@@ -624,6 +964,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "require 2 <= s,t <= n <= 64 and positive restarts and weights\n");
         return 2;
     }
+    if (options.triangle_free_hunt && options.s != 3) {
+        fprintf(stderr, "--triangle-free-hunt requires s=3\n");
+        return 2;
+    }
 
     Graph seed_graph;
     Graph *seed = NULL;
@@ -637,19 +981,32 @@ int main(int argc, char **argv) {
     struct timespec start;
     struct timespec end;
     timespec_get(&start, TIME_UTC);
-    SearchResult result = tabu_search(&options, seed);
+    SearchResult result = options.triangle_free_hunt ? triangle_free_search(&options)
+                                                     : tabu_search(&options, seed);
     timespec_get(&end, TIME_UTC);
     double elapsed = elapsed_seconds(start, end);
 
     printf("RESULT %s\n", result.found ? "FOUND" : "NOT_FOUND");
-    printf("BEST_OBJECTIVE=%" PRIu64 " K%d=%" PRIu64 " COMPLEMENT_K%d=%" PRIu64 "\n",
-           weighted_objective(result.best_objective, &options), options.s,
-           result.best_objective.graph_cliques, options.t,
-           result.best_objective.complement_cliques);
+    if (options.triangle_free_hunt) {
+        printf("BEST_SAMPLED_INDEPENDENCE=%d TARGET_MAX=%d\n",
+               result.best_sample_independence, options.t - 1);
+        printf("EXACT_INDEPENDENCE=%d\n",
+               exact_independence_number(&result.best_graph, result.best_sample_independence));
+    } else {
+        printf("BEST_OBJECTIVE=%" PRIu64 " K%d=%" PRIu64 " COMPLEMENT_K%d=%" PRIu64 "\n",
+               weighted_objective(result.best_objective, &options), options.s,
+               result.best_objective.graph_cliques, options.t,
+               result.best_objective.complement_cliques);
+    }
     printf("ITERATIONS=%" PRIu64 " BEST_ITERATION=%" PRIu64 " BEST_RESTART=%" PRIu64 "\n",
            result.iterations, result.best_iteration, result.best_restart);
     printf("ELAPSED_SECONDS=%.6f\n", elapsed);
     if (result.found) {
+        if (options.triangle_free_hunt &&
+            !exact_triangle_free_witness(&result.best_graph, options.t)) {
+            fprintf(stderr, "internal error: sampled success failed exact verification\n");
+            return 1;
+        }
         printf("ofBits upper-triangular rows:\n");
         print_upper_rows(&result.best_graph);
     }

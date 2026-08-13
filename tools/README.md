@@ -28,6 +28,24 @@ Hunt from perturbations of a seed graph:
 ./ramsey-search 5 5 42 --seed-file rows.txt --seed-perturb 8 --restarts 100
 ```
 
+Hunt for a triangle-free `(3,t,n)` witness while maintaining triangle-freeness as a hard invariant:
+
+```sh
+./ramsey-search 3 7 22 --triangle-free-hunt --restarts 1000 --max-iters 30000
+```
+
+This mode grows random triangle-free initial graphs, samples and locally augments independent sets,
+and repairs sampled violations with tabu edge additions or blocker removals. Every apparent success
+is checked by the exact clique counters before it is printed. The degree steering windows used for
+the main targets are:
+
+| Target | Degree window |
+| --- | --- |
+| `(3,8,27)` | `[4,7]` |
+| `(3,9,35)` | `[7,8]` |
+| `(3,10,39)` | `[3,9]` |
+| `(3,10,40)` | `[4,9]` |
+
 `--tabu-tenure`, `--temperature`, `--s-weight`, and `--t-weight` tune the search. `--rng-seed 0`
 substitutes a fixed nonzero constant because the generator cannot use a zero state. A seed file may
 contain either a bare list of decimal masks or a Lean-style bracketed list.
@@ -37,6 +55,10 @@ Combinatorial Theory, Series B, 1997), enumerated the 656 known `(5,5,42)` graph
 non-extendability. Thus a 43-vertex hunt cannot succeed by merely adding one vertex to those
 graphs; use random or genuinely perturbed starts for frontier experiments. A nonzero best
 objective is only a search baseline, not evidence that a witness does not exist.
+
+Angeltveit, “R(3,10) ≤ 41” ([arXiv:2401.00392](https://arxiv.org/abs/2401.00392), 2024),
+shows that `R(3,10)` is either 40 or 41. A `(3,10,40)` witness would establish the latter value;
+frontier runs are exploratory compute campaigns and are not expected to settle the problem quickly.
 
 To certify a successful result, paste the emitted rows into an `R55.lean`-style definition and use:
 

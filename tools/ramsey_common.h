@@ -1,0 +1,132 @@
+#ifndef RAMSEY_COMMON_H
+#define RAMSEY_COMMON_H
+
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+enum { MAX_VERTICES = 64 };
+
+typedef struct {
+    int n;
+    uint64_t rows[MAX_VERTICES];
+} Graph;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define RAMSEY_MAYBE_UNUSED __attribute__((unused))
+#else
+#define RAMSEY_MAYBE_UNUSED
+#endif
+
+static inline RAMSEY_MAYBE_UNUSED uint64_t full_mask(int n) {
+    return n == 64 ? UINT64_MAX : (UINT64_C(1) << n) - 1;
+}
+
+static inline RAMSEY_MAYBE_UNUSED uint64_t graph_neighbors(const Graph *graph, int vertex,
+                                                           bool complement) {
+    uint64_t mask = complement ? ~graph->rows[vertex] : graph->rows[vertex];
+    return mask & full_mask(graph->n) & ~(UINT64_C(1) << vertex);
+}
+
+static inline RAMSEY_MAYBE_UNUSED uint64_t clique_search_core(
+    const Graph *graph, uint64_t candidates, int size, bool complement, uint64_t chosen,
+    uint64_t *witness, bool stop_early) {
+    uint64_t count = 0;
+    if (size == 0) {
+        if (witness != NULL) {
+            *witness = chosen;
+        }
+        return 1;
+    }
+    if (__builtin_popcountll(candidates) < size) {
+        return 0;
+    }
+    /* Removing the lowest candidate before recursion gives every clique one ordering. */
+    while (candidates != 0) {
+        int vertex = __builtin_ctzll(candidates);
+        candidates &= candidates - 1;
+        uint64_t found = clique_search_core(
+            graph, candidates & graph_neighbors(graph, vertex, complement), size - 1,
+            complement, chosen | (UINT64_C(1) << vertex), witness, stop_early);
+        count += found;
+        if (stop_early && found != 0) {
+            return 1;
+        }
+    }
+    return count;
+}
+
+static inline RAMSEY_MAYBE_UNUSED uint64_t count_cliques_mask(
+    const Graph *graph, uint64_t candidates, int size, bool complement) {
+    return clique_search_core(graph, candidates, size, complement, 0, NULL, false);
+}
+
+static inline RAMSEY_MAYBE_UNUSED uint64_t count_cliques(const Graph *graph, int size,
+                                                         bool complement) {
+    return count_cliques_mask(graph, full_mask(graph->n), size, complement);
+}
+
+static inline RAMSEY_MAYBE_UNUSED bool find_clique_mask(
+    const Graph *graph, uint64_t candidates, int size, bool complement, uint64_t *witness) {
+    return clique_search_core(graph, candidates, size, complement, 0, witness, true) != 0;
+}
+
+static inline RAMSEY_MAYBE_UNUSED bool has_clique(const Graph *graph, int size, bool complement) {
+    uint64_t witness = 0;
+    return find_clique_mask(graph, full_mask(graph->n), size, complement, &witness);
+}
+
+static inline RAMSEY_MAYBE_UNUSED void print_upper_rows(const Graph *graph) {
+    printf("[");
+    for (int u = 0; u < graph->n; ++u) {
+        uint64_t lower = u == 63 ? UINT64_MAX : (UINT64_C(1) << (u + 1)) - 1;
+        printf("%" PRIu64 "%s", graph->rows[u] & ~lower,
+               u + 1 == graph->n ? "]\n" : ",\n ");
+    }
+}
+
+static inline RAMSEY_MAYBE_UNUSED double elapsed_seconds(struct timespec start,
+                                                         struct timespec end) {
+    return (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
+}
+
+static inline RAMSEY_MAYBE_UNUSED bool parse_u64(const char *text, uint64_t *value) {
+    const char *first = text;
+    char *end = NULL;
+    while (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' ||
+           *first == '\f' || *first == '\v') {
+        ++first;
+    }
+    if (*first == '-') {
+        fprintf(stderr, "invalid unsigned integer: %s\n", text);
+        return false;
+    }
+    errno = 0;
+    unsigned long long parsed = strtoull(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0') {
+        fprintf(stderr, "invalid unsigned integer: %s\n", text);
+        return false;
+    }
+    *value = (uint64_t)parsed;
+    return true;
+}
+
+static inline RAMSEY_MAYBE_UNUSED bool parse_int(const char *text, int *value) {
+    uint64_t parsed;
+    if (!parse_u64(text, &parsed)) {
+        return false;
+    }
+    if (parsed > INT_MAX) {
+        fprintf(stderr, "value out of range: %s\n", text);
+        return false;
+    }
+    *value = (int)parsed;
+    return true;
+}
+
+#endif
