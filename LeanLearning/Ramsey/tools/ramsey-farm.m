@@ -2,7 +2,7 @@
  * Metal chain farm for triangle-free Ramsey witness hunts.
  *
  * Build:
- * clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation -o ramsey-farm tools/ramsey-farm.m
+ * clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation -o ramsey-farm LeanLearning/Ramsey/tools/ramsey-farm.m
  */
 
 #import <Foundation/Foundation.h>

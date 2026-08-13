@@ -7,9 +7,9 @@ as upper-triangular `List Nat` rows compatible with `LeanLearning.Ramsey.ofBits`
 Build from the repository root:
 
 ```sh
-cc -std=c11 -O2 -Wall -Wextra -Werror -o ramsey-search tools/ramsey-search.c
-cc -std=c11 -O2 -Wall -Wextra -Werror -o circulant-sweep tools/circulant-sweep.c
-clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation -o ramsey-farm tools/ramsey-farm.m
+cc -std=c11 -O2 -Wall -Wextra -Werror -o ramsey-search LeanLearning/Ramsey/tools/ramsey-search.c
+cc -std=c11 -O2 -Wall -Wextra -Werror -o circulant-sweep LeanLearning/Ramsey/tools/circulant-sweep.c
+clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation -o ramsey-farm LeanLearning/Ramsey/tools/ramsey-farm.m
 ```
 
 Run the randomized counter checks and known-certificate checks:
@@ -60,7 +60,7 @@ restarts stagnant chains with fresh derived seeds, and reads the shared chain st
 Build and run it from the repository root:
 
 ```sh
-clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation -o ramsey-farm tools/ramsey-farm.m
+clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation -o ramsey-farm LeanLearning/Ramsey/tools/ramsey-farm.m
 ./ramsey-farm --selftest
 ./ramsey-farm 10 40 --chains 32768 --iters-per-round 2048 --max-rounds 64 --rng-seed 20260813
 ```

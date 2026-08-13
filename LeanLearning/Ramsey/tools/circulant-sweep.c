@@ -1,5 +1,5 @@
 /*
- * Build: cc -std=c11 -O2 -Wall -Wextra -Werror -o circulant-sweep tools/circulant-sweep.c
+ * Build: cc -std=c11 -O2 -Wall -Wextra -Werror -o circulant-sweep LeanLearning/Ramsey/tools/circulant-sweep.c
  */
 
 #include <inttypes.h>

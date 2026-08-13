@@ -1,5 +1,5 @@
 /*
- * Build: cc -std=c11 -O2 -Wall -Wextra -Werror -o ramsey-search tools/ramsey-search.c
+ * Build: cc -std=c11 -O2 -Wall -Wextra -Werror -o ramsey-search LeanLearning/Ramsey/tools/ramsey-search.c
  */
 
 #include <errno.h>
