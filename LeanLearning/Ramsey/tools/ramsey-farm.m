@@ -75,6 +75,33 @@ typedef struct {
     .member = default_value,
 #define DEFAULT_POLICY ((Policy){POLICY_FIELDS(POLICY_DEFAULT)})
 
+enum {
+#define POLICY_INDEX(tag, member, name, minimum, maximum, default_value) POLICY_INDEX_##tag,
+    POLICY_FIELDS(POLICY_INDEX)
+#undef POLICY_INDEX
+    POLICY_FIELD_COUNT
+};
+
+#define POLICY_MASK(index) (UINT32_C(1) << (index))
+#define POLICY_ALL (POLICY_MASK(POLICY_FIELD_COUNT) - 1)
+
+typedef struct {
+    const char *name;
+    size_t offset;
+    int64_t minimum;
+    int64_t maximum;
+} PolicyField;
+
+static const PolicyField POLICY_FIELD_TABLE[] = {
+#define POLICY_DESCRIPTOR(tag, member, name, minimum, maximum, default_value) \
+    {name, offsetof(Policy, member), minimum, maximum},
+    POLICY_FIELDS(POLICY_DESCRIPTOR)
+#undef POLICY_DESCRIPTOR
+};
+
+_Static_assert(sizeof(POLICY_FIELD_TABLE) / sizeof(POLICY_FIELD_TABLE[0]) ==
+               POLICY_FIELD_COUNT, "Policy descriptor table must cover every field");
+
 typedef struct {
     uint32_t n;
     uint32_t t;
@@ -112,6 +139,9 @@ typedef struct {
     bool max_rounds_explicit;
     bool seed_explicit;
     bool checkpoint_every_explicit;
+    uint32_t policy_explicit_mask;
+    uint32_t policy_cli_override_mask;
+    Policy policy_cli_overrides;
 } Options;
 
 typedef struct {
@@ -182,6 +212,8 @@ typedef struct {
     FinalistTracker tracker;
     FILE *journal;
 } FarmHost;
+
+static bool load_policy_file(const char *path, Policy *policy, uint32_t *mask, bool report);
 
 static const char *const KERNEL_SOURCE =
     "#include <metal_stdlib>\n"
@@ -397,6 +429,32 @@ static uint64_t graph_hash(const Graph *graph) {
         hash *= UINT64_C(1099511628211);
     }
     return hash;
+}
+
+static int64_t policy_field_value(const Policy *policy, const PolicyField *field) {
+    const uint8_t *address = (const uint8_t *)policy + field->offset;
+    return field->minimum < 0 ? (int64_t)*(const int32_t *)address :
+                                (int64_t)*(const uint32_t *)address;
+}
+
+static void set_policy_field_value(Policy *policy, const PolicyField *field, int64_t value) {
+    uint8_t *address = (uint8_t *)policy + field->offset;
+    if (field->minimum < 0) *(int32_t *)address = (int32_t)value;
+    else *(uint32_t *)address = (uint32_t)value;
+}
+
+static bool policy_valid(const Policy *policy, bool report) {
+    for (size_t i = 0; i < POLICY_FIELD_COUNT; ++i) {
+        int64_t value = policy_field_value(policy, &POLICY_FIELD_TABLE[i]);
+        if (value < POLICY_FIELD_TABLE[i].minimum || value > POLICY_FIELD_TABLE[i].maximum) {
+            if (report) {
+                fprintf(stderr, "policy value for %s is out of range\n",
+                        POLICY_FIELD_TABLE[i].name);
+            }
+            return false;
+        }
+    }
+    return true;
 }
 
 static void handle_sigint(int signal_number) {
@@ -1052,6 +1110,57 @@ static bool checkpoint_rejection_selftest(const CheckpointData *valid,
     return rejected;
 }
 
+static bool write_selftest_text(const char *path, const char *contents) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    size_t length = strlen(contents);
+    bool ok = fd >= 0 && write_full(fd, contents, length);
+    if (fd >= 0 && close(fd) != 0) ok = false;
+    return ok;
+}
+
+static bool policy_parsing_selftest(void) {
+    char valid_path[64];
+    char unknown_path[64];
+    char range_path[64];
+    if (!make_temporary_path(valid_path) || !make_temporary_path(unknown_path) ||
+        !make_temporary_path(range_path)) return false;
+    const char *valid_text = "add-bias -700\nremove-bias 96\nrandom-skip 5\n"
+                             "greedy-samples 12\ntabu-tenure 9\n"
+                             "growth-multiplier 20\nstall-rounds 4\n";
+    bool wrote = write_selftest_text(valid_path, valid_text) &&
+                 write_selftest_text(unknown_path, "unknown-knob 1\n");
+    Policy policy = DEFAULT_POLICY;
+    uint32_t mask = 0;
+    bool valid = wrote && load_policy_file(valid_path, &policy, &mask, false) &&
+                 mask == POLICY_ALL && policy.add_bias == -700 && policy.remove_bias == 96 &&
+                 policy.random_skip == 5 && policy.greedy_samples == 12 &&
+                 policy.tabu_tenure == 9 && policy.growth_multiplier == 20 &&
+                 policy.stall_rounds == 4;
+    Policy rejected_policy = DEFAULT_POLICY;
+    uint32_t rejected_mask = 0;
+    bool unknown_rejected = wrote &&
+        !load_policy_file(unknown_path, &rejected_policy, &rejected_mask, false);
+    const char *invalid_entries[] = {"tabu-tenure 17\n", "tabu-tenure 0\n",
+                                     "random-skip 0\n", "greedy-samples 0\n",
+                                     "growth-multiplier 0\n", "stall-rounds 0\n"};
+    bool ranges_rejected = wrote;
+    for (size_t i = 0; i < sizeof(invalid_entries) / sizeof(invalid_entries[0]); ++i) {
+        rejected_policy = DEFAULT_POLICY;
+        rejected_mask = 0;
+        if (!write_selftest_text(range_path, invalid_entries[i]) ||
+            load_policy_file(range_path, &rejected_policy, &rejected_mask, false)) {
+            ranges_rejected = false;
+        }
+    }
+    (void)unlink(valid_path);
+    (void)unlink(unknown_path);
+    (void)unlink(range_path);
+    if (!valid || !unknown_rejected || !ranges_rejected) return false;
+    printf("selftest: parsed a valid policy file and rejected unknown, out-of-range, and "
+           "zero-divisor entries\n");
+    return true;
+}
+
 static bool default_policy_identity_selftest(const MetalFarm *farm, uint64_t seed) {
     char default_path[64];
     char legacy_path[64];
@@ -1224,6 +1333,10 @@ static bool run_selftest(const MetalFarm *farm, uint64_t seed) {
     if (!trust_boundary_selftest()) {
         return false;
     }
+    if (!policy_parsing_selftest()) {
+        fprintf(stderr, "selftest: policy parsing checks FAILED\n");
+        return false;
+    }
     if (!default_policy_identity_selftest(farm, seed + 7)) {
         fprintf(stderr, "selftest: default policy identity check FAILED\n");
         return false;
@@ -1349,13 +1462,16 @@ static void usage(FILE *stream) {
     fprintf(stream,
             "usage: ramsey-farm t n [--chains N] [--iters-per-round K] "
             "[--max-rounds R] [--rng-seed S] [--checkpoint FILE] "
-            "[--checkpoint-every R] [--journal FILE]\n"
+            "[--checkpoint-every R] [--journal FILE] [--policy FILE] "
+            "[--policy-KEY VALUE]\n"
             "       ramsey-farm --resume FILE [--checkpoint NEWFILE] [--max-rounds R] "
-            "[--journal FILE]\n"
+            "[--journal FILE] [--policy FILE] [--policy-KEY VALUE]\n"
             "       (--resume writes back to FILE unless --checkpoint overrides it)\n"
             "       ramsey-farm --selftest [--rng-seed S]\n"
             "       ramsey-farm --bench [--chains N] [--iters-per-round K] "
-            "[--max-rounds R] [--rng-seed S]\n");
+            "[--max-rounds R] [--rng-seed S] [--policy FILE] [--policy-KEY VALUE]\n"
+            "policy keys: add-bias remove-bias random-skip greedy-samples tabu-tenure "
+            "growth-multiplier stall-rounds\n");
 }
 
 static bool parse_u32_option(const char *text, uint32_t *value) {
@@ -1368,6 +1484,74 @@ static bool parse_u32_option(const char *text, uint32_t *value) {
     }
     *value = (uint32_t)parsed;
     return true;
+}
+
+static bool parse_policy_assignment(Policy *policy, const char *key, const char *value,
+                                    uint32_t *mask, bool report) {
+    size_t field_index = 0;
+    while (field_index < POLICY_FIELD_COUNT &&
+           strcmp(key, POLICY_FIELD_TABLE[field_index].name) != 0) ++field_index;
+    if (field_index == POLICY_FIELD_COUNT) {
+        if (report) fprintf(stderr, "unknown policy key: %s\n", key);
+        return false;
+    }
+    char *end = NULL;
+    errno = 0;
+    long long parsed = strtoll(value, &end, 10);
+    const PolicyField *field = &POLICY_FIELD_TABLE[field_index];
+    if (errno != 0 || end == value || *end != '\0' || parsed < field->minimum ||
+        parsed > field->maximum) {
+        if (report) fprintf(stderr, "policy value is out of range: %s\n", value);
+        return false;
+    }
+    set_policy_field_value(policy, field, parsed);
+    *mask |= POLICY_MASK(field_index);
+    return true;
+}
+
+static bool load_policy_file(const char *path, Policy *policy, uint32_t *mask, bool report) {
+    FILE *file = fopen(path, "r");
+    if (file == NULL) {
+        if (report) fprintf(stderr, "cannot open policy file %s\n", path);
+        return false;
+    }
+    char line[512];
+    unsigned line_number = 0;
+    bool ok = true;
+    while (ok && fgets(line, sizeof(line), file) != NULL) {
+        ++line_number;
+        if (strchr(line, '\n') == NULL && !feof(file)) {
+            if (report) fprintf(stderr, "%s:%u: policy line is too long\n", path, line_number);
+            ok = false;
+            break;
+        }
+        char key[64];
+        char value[64];
+        char extra[2];
+        int fields = sscanf(line, " %63s %63s %1s", key, value, extra);
+        if (fields == EOF || fields == 0 || key[0] == '#') continue;
+        if (fields != 2) {
+            if (report) fprintf(stderr, "%s:%u: expected 'key value'\n", path, line_number);
+            ok = false;
+            break;
+        }
+        if (!parse_policy_assignment(policy, key, value, mask, report)) {
+            if (report) fprintf(stderr, "%s:%u: invalid policy entry\n", path, line_number);
+            ok = false;
+        }
+    }
+    if (ferror(file) != 0 || fclose(file) != 0) ok = false;
+    return ok;
+}
+
+static void apply_policy_overrides(Options *options) {
+    for (size_t i = 0; i < POLICY_FIELD_COUNT; ++i) {
+        if ((options->policy_cli_override_mask & POLICY_MASK(i)) != 0) {
+            set_policy_field_value(&options->policy, &POLICY_FIELD_TABLE[i],
+                                   policy_field_value(&options->policy_cli_overrides,
+                                                      &POLICY_FIELD_TABLE[i]));
+        }
+    }
 }
 
 static bool parse_options(int argc, char **argv, int start, bool selftest, Options *options) {
@@ -1409,12 +1593,22 @@ static bool parse_options(int argc, char **argv, int start, bool selftest, Optio
             options->resume_path = value;
         } else if (strcmp(name, "--journal") == 0) {
             options->journal_path = value;
+        } else if (strcmp(name, "--policy") == 0) {
+            if (!load_policy_file(value, &options->policy, &options->policy_explicit_mask,
+                                  true)) return false;
+        } else if (strncmp(name, "--policy-", 9) == 0) {
+            uint32_t assigned = 0;
+            if (!parse_policy_assignment(&options->policy_cli_overrides, name + 9, value,
+                                         &assigned, true)) return false;
+            options->policy_cli_override_mask |= assigned;
+            options->policy_explicit_mask |= assigned;
         } else {
             fprintf(stderr, "unknown option: %s\n", name);
             return false;
         }
     }
-    return true;
+    apply_policy_overrides(options);
+    return policy_valid(&options->policy, true);
 }
 
 int main(int argc, char **argv) {

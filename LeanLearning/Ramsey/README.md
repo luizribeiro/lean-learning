@@ -82,6 +82,43 @@ eight greedy samples and a small recent-flip ring, while the CPU 5a implementati
 samples with augmentation and its full tabu bookkeeping.
 These are point-in-time measurements and are expected to drift as the search heuristics evolve.
 
+### Search policies
+
+The farm's search policy can be loaded from a text file with `--policy FILE`. Each nonblank,
+non-comment line is one `key value` pair; unknown keys, malformed lines, and values outside the
+documented ranges are rejected. Files may specify only the values they want to change. The keys,
+ranges, and defaults are:
+
+| Key | Range | Default |
+| --- | ---: | ---: |
+| `add-bias` | `-1000000`–`1000000` | `-640` |
+| `remove-bias` | `-1000000`–`1000000` | `128` |
+| `random-skip` | `1`–`4294967295` | `8` |
+| `greedy-samples` | `1`–`1024` | `8` |
+| `tabu-tenure` | `1`–`16` | `16` |
+| `growth-multiplier` | `1`–`65535` | `12` |
+| `stall-rounds` | `1`–`4294967295` | `3` |
+
+Every key also has an individual CLI form, such as `--policy-greedy-samples 12`. Individual
+forms override policy-file values regardless of argument order. With no policy options, all seven
+defaults reproduce the original hardcoded behavior.
+
+For example, save a policy as `explore.policy`:
+
+```text
+# Favor more independent-set sampling and shorter move memory.
+greedy-samples 12
+tabu-tenure 10
+random-skip 6
+```
+
+Then run `(3,8,27)`, overriding the file's sample count on the CLI:
+
+```sh
+./ramsey-farm 8 27 --chains 4096 --iters-per-round 256 --max-rounds 8 \
+  --rng-seed 20260813 --policy explore.policy --policy-greedy-samples 16
+```
+
 A bounded frontier demonstration with 32,768 chains, 2,048 iterations per round, and 64 rounds
 completed 4,294,967,296 chain-iterations in 211.475 seconds. It checked 1,158,892 GPU claims on
 the CPU, found no `(3,10,40)` witness, and reached best exact independence number 11: an honest
