@@ -93,6 +93,29 @@ check representation symmetry, triangle-freeness, and absence of an independent 
 then are `ofBits` rows printed. Those rows are still only an input to the final trust boundary:
 paste them into a Lean certificate and let `ramseyCheck_sound` kernel-check the result.
 
+### Checkpoints and resume
+
+Long campaigns can atomically checkpoint their complete GPU chain state every fixed number of
+rounds. A first Ctrl-C lets the current round and its CPU checks finish, writes the checkpoint,
+prints a summary, and exits with status 130; a second Ctrl-C aborts immediately. For example:
+
+```sh
+./ramsey-farm 10 40 --chains 32768 --iters-per-round 2048 --max-rounds 400 \
+  --rng-seed 20260813 --checkpoint campaign.chk --checkpoint-every 8
+# Press Ctrl-C once when it is time to pause.
+./ramsey-farm --resume campaign.chk --max-rounds 400
+```
+
+`--checkpoint-every` defaults to 8, is persisted across resume, and a final checkpoint is also
+written on every clean exit. `--resume` writes back to the loaded checkpoint unless a different
+path is supplied with `--checkpoint`.
+`--max-rounds` is the cumulative campaign limit, not a number of extra resumed rounds. On resume,
+`t`, `n`, `--chains`, `--iters-per-round`, and `--rng-seed` may be omitted and restored from the
+versioned header; explicitly supplied values must match. The file contains an ABI-stamped header
+and raw chain states, so incompatible versions and parameter mismatches are refused. Resumed GPU
+claims still pass the same CPU exact verification gate, and only a successful Lean certificate is
+final.
+
 Sweep every circulant connection set for a fixed target:
 
 ```sh

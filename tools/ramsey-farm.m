@@ -9,17 +9,32 @@
 #import <Metal/Metal.h>
 
 #include <inttypes.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "ramsey_common.h"
 
-enum { RECENT_FLIPS = 16, FINALISTS_PER_ROUND = 4 };
+enum {
+    RECENT_FLIPS = 16,
+    FINALISTS_PER_ROUND = 4,
+    CHECKPOINT_VERSION = 1,
+    CHAIN_STATE_SIZE = 1632,
+    /* 130 follows the conventional 128 + SIGINT exit-status encoding. */
+    INTERRUPTED_EXIT = 130
+};
+
+static const uint8_t CHECKPOINT_MAGIC[8] = {'R', 'A', 'M', 'F', 'A', 'R', 'M', '\0'};
+static volatile sig_atomic_t interrupt_count = 0;
+static uint32_t selftest_interrupt_at_round = 0;
 
 /* Keep this layout synchronized with MSL ChainState: recent[16] and the 1632-byte assert. */
 typedef struct {
@@ -48,7 +63,7 @@ typedef struct {
     uint64_t seed;
 } KernelParams;
 
-_Static_assert(sizeof(ChainState) == 1632, "ChainState layout must match Metal");
+_Static_assert(sizeof(ChainState) == CHAIN_STATE_SIZE, "ChainState layout must match Metal");
 _Static_assert(offsetof(ChainState, rng) == 1536, "ChainState layout must match Metal");
 _Static_assert(sizeof(KernelParams) == 40, "KernelParams layout must match Metal");
 
@@ -59,6 +74,15 @@ typedef struct {
     uint32_t iterations_per_round;
     uint32_t max_rounds;
     uint64_t rng_seed;
+    uint32_t checkpoint_every;
+    const char *checkpoint_path;
+    const char *resume_path;
+    bool t_n_explicit;
+    bool chains_explicit;
+    bool iterations_explicit;
+    bool max_rounds_explicit;
+    bool seed_explicit;
+    bool checkpoint_every_explicit;
 } Options;
 
 typedef struct {
@@ -75,7 +99,38 @@ typedef struct {
     uint64_t batch_checked;
     uint64_t restarts;
     double elapsed;
+    bool interrupted;
+    bool io_ok;
 } FarmResult;
+
+typedef struct {
+    uint8_t magic[8];
+    uint32_t version;
+    uint32_t header_size;
+    uint32_t chain_state_size;
+    uint32_t t;
+    uint32_t n;
+    uint32_t chain_count;
+    uint32_t iterations_per_round;
+    uint32_t target_max_rounds;
+    uint32_t checkpoint_every;
+    uint32_t best_sampled;
+    uint32_t best_exact;
+    /* Reserved zero space lets a future format version add a small header flag. */
+    uint32_t reserved;
+    uint64_t rng_seed;
+    uint64_t completed_rounds;
+    uint64_t chain_iterations;
+    uint64_t claims_checked;
+    uint64_t restart_count;
+    uint64_t batch_checked;
+    uint64_t exact_rows[MAX_VERTICES];
+} CheckpointHeader;
+
+typedef struct {
+    CheckpointHeader header;
+    ChainState *states;
+} CheckpointData;
 
 typedef struct {
     id<MTLDevice> device;
@@ -88,6 +143,14 @@ typedef struct {
     size_t count;
     size_t capacity;
 } FinalistTracker;
+
+typedef struct {
+    id<MTLBuffer> buffer;
+    ChainState *states;
+    uint32_t *last_claims;
+    uint64_t *seen_hashes;
+    FinalistTracker tracker;
+} FarmHost;
 
 static const char *const KERNEL_SOURCE =
     "#include <metal_stdlib>\n"
@@ -296,6 +359,211 @@ static uint64_t graph_hash(const Graph *graph) {
     return hash;
 }
 
+static void handle_sigint(int signal_number) {
+    (void)signal_number;
+    if (interrupt_count != 0) {
+        _exit(INTERRUPTED_EXIT);
+    }
+    interrupt_count = 1;
+}
+
+static bool install_signal_handler(void) {
+    struct sigaction action = {0};
+    action.sa_handler = handle_sigint;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) != 0) {
+        perror("sigaction");
+        return false;
+    }
+    return true;
+}
+
+static bool write_full(int fd, const void *data, size_t length) {
+    const uint8_t *cursor = data;
+    while (length != 0) {
+        ssize_t written = write(fd, cursor, length);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return false;
+        cursor += (size_t)written;
+        length -= (size_t)written;
+    }
+    return true;
+}
+
+static bool read_full(int fd, void *data, size_t length) {
+    uint8_t *cursor = data;
+    while (length != 0) {
+        ssize_t count = read(fd, cursor, length);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        cursor += (size_t)count;
+        length -= (size_t)count;
+    }
+    return true;
+}
+
+static CheckpointHeader make_checkpoint_header(const Options *options,
+                                               const FarmResult *result) {
+    CheckpointHeader header = {0};
+    memcpy(header.magic, CHECKPOINT_MAGIC, sizeof(header.magic));
+    header.version = CHECKPOINT_VERSION;
+    header.header_size = (uint32_t)sizeof(header);
+    header.chain_state_size = CHAIN_STATE_SIZE;
+    header.t = (uint32_t)options->t;
+    header.n = (uint32_t)options->n;
+    header.chain_count = options->chains;
+    header.iterations_per_round = options->iterations_per_round;
+    header.target_max_rounds = options->max_rounds;
+    header.checkpoint_every = options->checkpoint_every;
+    header.best_sampled = (uint32_t)result->best_sampled;
+    header.best_exact = (uint32_t)result->best_exact;
+    header.rng_seed = options->rng_seed;
+    header.completed_rounds = result->rounds;
+    header.chain_iterations = result->chain_iterations;
+    header.claims_checked = result->claims_checked;
+    header.restart_count = result->restarts;
+    header.batch_checked = result->batch_checked;
+    memcpy(header.exact_rows, result->exact_graph.rows, sizeof(header.exact_rows));
+    return header;
+}
+
+static bool write_checkpoint_image(const char *path, const CheckpointHeader *header,
+                                   const ChainState *states) {
+    size_t temporary_length = strlen(path) + sizeof(".tmp");
+    char *temporary = malloc(temporary_length);
+    if (temporary == NULL) return false;
+    (void)snprintf(temporary, temporary_length, "%s.tmp", path);
+    int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    size_t state_bytes = (size_t)header->chain_count * header->chain_state_size;
+    bool ok = fd >= 0 && write_full(fd, header, sizeof(*header)) &&
+              write_full(fd, states, state_bytes) && fsync(fd) == 0;
+    if (fd >= 0 && close(fd) != 0) ok = false;
+    if (ok && rename(temporary, path) != 0) ok = false;
+    if (!ok) {
+        fprintf(stderr, "could not atomically write checkpoint %s\n", path);
+        (void)unlink(temporary);
+    }
+    free(temporary);
+    return ok;
+}
+
+static bool write_checkpoint(const char *path, const Options *options,
+                             const FarmResult *result, const ChainState *states) {
+    CheckpointHeader header = make_checkpoint_header(options, result);
+    if (!write_checkpoint_image(path, &header, states)) return false;
+    printf("checkpoint: wrote %s at round=%u\n", path, result->rounds);
+    fflush(stdout);
+    return true;
+}
+
+static bool validate_checkpoint_header(const CheckpointHeader *header, off_t file_size,
+                                       bool report) {
+    bool identity = memcmp(header->magic, CHECKPOINT_MAGIC, sizeof(header->magic)) == 0 &&
+                    header->version == CHECKPOINT_VERSION &&
+                    header->header_size == sizeof(*header) &&
+                    header->chain_state_size == CHAIN_STATE_SIZE;
+    bool bounds = header->n >= 2 && header->n <= MAX_VERTICES &&
+                  header->t >= 2 && header->t <= header->n && header->chain_count != 0 &&
+                  header->iterations_per_round != 0 && header->checkpoint_every != 0 &&
+                  header->completed_rounds <= UINT32_MAX;
+    uint64_t expected = sizeof(*header) +
+                        (uint64_t)header->chain_count * header->chain_state_size;
+    if (!identity || !bounds || expected != (uint64_t)file_size) {
+        if (report) fprintf(stderr, "checkpoint header or file size is invalid\n");
+        return false;
+    }
+    return true;
+}
+
+static bool apply_checkpoint_options(const CheckpointHeader *header, Options *options,
+                                     bool report) {
+    bool mismatch = (options->t_n_explicit &&
+                     (options->t != (int)header->t || options->n != (int)header->n)) ||
+                    (options->chains_explicit && options->chains != header->chain_count) ||
+                    (options->iterations_explicit &&
+                     options->iterations_per_round != header->iterations_per_round) ||
+                    (options->seed_explicit && options->rng_seed != header->rng_seed) ||
+                    (options->checkpoint_every_explicit &&
+                     options->checkpoint_every != header->checkpoint_every);
+    if (mismatch) {
+        if (report) fprintf(stderr, "checkpoint parameters do not match the CLI\n");
+        return false;
+    }
+    options->t = (int)header->t;
+    options->n = (int)header->n;
+    options->chains = header->chain_count;
+    options->iterations_per_round = header->iterations_per_round;
+    options->rng_seed = header->rng_seed;
+    options->checkpoint_every = header->checkpoint_every;
+    if (!options->max_rounds_explicit) options->max_rounds = header->target_max_rounds;
+    if ((uint64_t)options->max_rounds < header->completed_rounds) {
+        if (report) fprintf(stderr, "--max-rounds is below the checkpoint's completed rounds\n");
+        return false;
+    }
+    return true;
+}
+
+static bool validate_checkpoint_summary(const CheckpointHeader *header, bool report) {
+    bool bounds = header->best_sampled >= 1 && header->best_sampled <= header->n + 1 &&
+                  header->best_exact >= 1 && header->best_exact <= header->n + 1;
+    if (!bounds) {
+        if (report) fprintf(stderr, "checkpoint summary bounds are invalid\n");
+        return false;
+    }
+    if (header->best_exact == header->n + 1) return true;
+    Graph graph = graph_from_rows(header->exact_rows, (int)header->n);
+    bool verified = graph_representation_valid(&graph) && !has_clique(&graph, 3, false) &&
+                    exact_independence_number(&graph, 1) == (int)header->best_exact;
+    if (!verified && report) {
+        fprintf(stderr, "checkpoint's persisted exact finalist failed CPU verification\n");
+    }
+    return verified;
+}
+
+static bool load_checkpoint(const char *path, Options *options, CheckpointData *data,
+                            bool report) {
+    int fd = open(path, O_RDONLY);
+    struct stat status;
+    if (fd < 0) {
+        if (report) fprintf(stderr, "cannot open checkpoint %s\n", path);
+        return false;
+    }
+    bool unreadable = fstat(fd, &status) != 0 ||
+                      !read_full(fd, &data->header, sizeof(data->header));
+    bool ok = !unreadable && validate_checkpoint_header(&data->header, status.st_size, report) &&
+              apply_checkpoint_options(&data->header, options, report) &&
+              validate_checkpoint_summary(&data->header, report);
+    size_t bytes = ok ? (size_t)data->header.chain_count * sizeof(ChainState) : 0;
+    if (ok) {
+        data->states = malloc(bytes);
+        if (data->states == NULL || !read_full(fd, data->states, bytes)) {
+            unreadable = true;
+            ok = false;
+        }
+    }
+    if (fd >= 0) (void)close(fd);
+    if (!ok) {
+        free(data->states);
+        data->states = NULL;
+        if (report && unreadable) {
+            fprintf(stderr, "checkpoint %s is unreadable or truncated\n", path);
+        }
+    }
+    return ok;
+}
+
+static void restore_checkpoint_result(const CheckpointHeader *header, FarmResult *result) {
+    result->best_sampled = (int)header->best_sampled;
+    result->best_exact = (int)header->best_exact;
+    result->rounds = (uint32_t)header->completed_rounds;
+    result->chain_iterations = header->chain_iterations;
+    result->claims_checked = header->claims_checked;
+    result->restarts = header->restart_count;
+    result->batch_checked = header->batch_checked;
+    result->exact_graph.n = (int)header->n;
+    memcpy(result->exact_graph.rows, header->exact_rows, sizeof(header->exact_rows));
+}
+
 static bool make_metal_farm(MetalFarm *farm) {
     farm->device = MTLCreateSystemDefaultDevice();
     if (farm->device == nil) {
@@ -411,6 +679,10 @@ static bool measure_finalist(const Graph *graph, int sampled, const Options *opt
         tracker->hashes[tracker->count++] = hash;
     }
     int exact = exact_independence_number(graph, sampled);
+    if (exact < options->t) {
+        result->found = true;
+        result->graph = *graph;
+    }
     if (exact < result->best_exact) {
         result->best_exact = exact;
         result->exact_graph = *graph;
@@ -418,10 +690,6 @@ static bool measure_finalist(const Graph *graph, int sampled, const Options *opt
             printf("round=%u best-exact-independence=%d (CPU verified)\n", round + 1, exact);
             fflush(stdout);
         }
-    }
-    if (exact < options->t) {
-        result->found = true;
-        result->graph = *graph;
     }
     return true;
 }
@@ -442,7 +710,9 @@ static bool verify_claims_and_track_best(ChainState *states, const Options *opti
             }
             (void)measure_finalist(&result->graph, state->best, options, round, verbose,
                                    tracker, result);
-            if (!result->invariant_ok || result->found) return result->invariant_ok;
+            if (!result->invariant_ok || !result->io_ok || result->found) {
+                return result->invariant_ok && result->io_ok;
+            }
         }
         if (state->claim_serial == last_claims[chain]) continue;
         last_claims[chain] = state->claim_serial;
@@ -453,7 +723,7 @@ static bool verify_claims_and_track_best(ChainState *states, const Options *opti
             result->graph = claim;
             (void)measure_finalist(&claim, state->claim, options, round, verbose,
                                    tracker, result);
-            return result->invariant_ok;
+            return result->invariant_ok && result->io_ok;
         }
     }
     return true;
@@ -472,7 +742,9 @@ static bool track_round_finalists(const ChainState *states, const Options *optio
             if (measure_finalist(&graph, sampled, options, round, verbose, tracker, result)) {
                 ++measured;
             }
-            if (!result->invariant_ok || result->found) return result->invariant_ok;
+            if (!result->invariant_ok || !result->io_ok || result->found) {
+                return result->invariant_ok && result->io_ok;
+            }
         }
     }
     return true;
@@ -491,31 +763,66 @@ static void restart_stagnant_chains(ChainState *states, const Options *options,
     }
 }
 
-static FarmResult run_farm(const MetalFarm *farm, const Options *options, bool verify_batch,
-                           bool verbose) {
+static bool prepare_farm_host(const MetalFarm *farm, const Options *options,
+                              const CheckpointData *resume, FarmResult *result,
+                              FarmHost *host) {
+    size_t state_bytes = (size_t)options->chains * sizeof(ChainState);
+    host->buffer = [farm->device newBufferWithLength:state_bytes
+                                             options:MTLResourceStorageModeShared];
+    if (host->buffer == nil) {
+        fprintf(stderr, "could not allocate %.1f MiB of shared Metal state\n",
+                (double)state_bytes / (1024.0 * 1024.0));
+        return false;
+    }
+    host->states = host->buffer.contents;
+    if (resume == NULL) memset(host->states, 0, state_bytes);
+    else {
+        memcpy(host->states, resume->states, state_bytes);
+        restore_checkpoint_result(&resume->header, result);
+    }
+    host->last_claims = calloc(options->chains, sizeof(*host->last_claims));
+    size_t capacity = (size_t)options->max_rounds * FINALISTS_PER_ROUND + options->n + 1;
+    host->seen_hashes = calloc(capacity, sizeof(*host->seen_hashes));
+    if (host->last_claims == NULL || host->seen_hashes == NULL) return false;
+    if (resume != NULL) {
+        for (uint32_t chain = 0; chain < options->chains; ++chain) {
+            host->last_claims[chain] = host->states[chain].claim_serial;
+        }
+    }
+    host->tracker = (FinalistTracker){host->seen_hashes, 0, capacity};
+    return true;
+}
+
+static void cleanup_farm_host(FarmHost *host) {
+    free(host->last_claims);
+    free(host->seen_hashes);
+}
+
+static bool maybe_checkpoint_round(const Options *options, const FarmResult *result,
+                                   const ChainState *states, bool final_tail,
+                                   uint32_t *checkpointed_round) {
+    bool checkpoint_due = options->checkpoint_path != NULL && result->io_ok &&
+                          result->invariant_ok &&
+                          (final_tail ? *checkpointed_round != result->rounds :
+                           (result->rounds % options->checkpoint_every == 0 ||
+                            (interrupt_count != 0 && !result->found)));
+    if (!checkpoint_due) return true;
+    if (!write_checkpoint(options->checkpoint_path, options, result, states)) return false;
+    *checkpointed_round = result->rounds;
+    return true;
+}
+
+static FarmResult run_farm(const MetalFarm *farm, const Options *options,
+                           const CheckpointData *resume, bool verify_batch, bool verbose) {
     FarmResult result = {.invariant_ok = true,
                          .rng_distinct = true,
                          .best_sampled = options->n + 1,
-                         .best_exact = options->n + 1};
-    size_t state_bytes = (size_t)options->chains * sizeof(ChainState);
-    id<MTLBuffer> buffer = [farm->device newBufferWithLength:state_bytes
-                                                    options:MTLResourceStorageModeShared];
-    if (buffer == nil) {
-        fprintf(stderr, "could not allocate %.1f MiB of shared Metal state\n",
-                (double)state_bytes / (1024.0 * 1024.0));
-        result.invariant_ok = false;
-        return result;
-    }
-    memset(buffer.contents, 0, state_bytes);
-    ChainState *states = buffer.contents;
-    uint32_t *last_claims = calloc(options->chains, sizeof(*last_claims));
-    size_t hash_capacity = (size_t)options->max_rounds * FINALISTS_PER_ROUND +
-                           (size_t)options->n + 1;
-    uint64_t *seen_hashes = calloc(hash_capacity == 0 ? 1 : hash_capacity, sizeof(*seen_hashes));
-    if (last_claims == NULL || seen_hashes == NULL) {
+                         .best_exact = options->n + 1,
+                         .io_ok = true};
+    FarmHost host = {0};
+    if (!prepare_farm_host(farm, options, resume, &result, &host)) {
         fprintf(stderr, "host allocation failed\n");
-        free(last_claims);
-        free(seen_hashes);
+        cleanup_farm_host(&host);
         result.invariant_ok = false;
         return result;
     }
@@ -526,10 +833,10 @@ static FarmResult run_farm(const MetalFarm *farm, const Options *options, bool v
     struct timespec start;
     struct timespec end;
     clock_gettime(CLOCK_MONOTONIC, &start);
-    FinalistTracker tracker = {
-        .hashes = seen_hashes, .count = 0, .capacity = hash_capacity};
+    uint32_t checkpointed_round = UINT32_MAX;
 
-    for (uint32_t round = 0; round < options->max_rounds && !result.found; ++round) {
+    for (uint32_t round = result.rounds;
+         round < options->max_rounds && !result.found && result.io_ok; ++round) {
         KernelParams params = {.n = (uint32_t)options->n,
                                .t = (uint32_t)options->t,
                                .chain_count = options->chains,
@@ -539,36 +846,50 @@ static FarmResult run_farm(const MetalFarm *farm, const Options *options, bool v
                                .round = round,
                                .padding = 0,
                                .seed = options->rng_seed};
-        if (!dispatch_round(farm, buffer, &params)) {
+        if (!dispatch_round(farm, host.buffer, &params)) {
             result.invariant_ok = false;
             break;
         }
         result.rounds = round + 1;
         result.chain_iterations +=
             (uint64_t)options->chains * options->iterations_per_round;
+        if (selftest_interrupt_at_round == result.rounds) interrupt_count = 1;
 
         if (round == 0) {
-            result.rng_distinct = rng_streams_are_distinct(states, options->chains);
+            result.rng_distinct = rng_streams_are_distinct(host.states, options->chains);
         }
 
-        if (!audit_triangle_free_batch(states, options, verify_batch, &result)) {
+        if (!audit_triangle_free_batch(host.states, options, verify_batch, &result)) {
             break;
         }
-        if (!verify_claims_and_track_best(states, options, round, minimum, maximum,
-                                          last_claims, verbose, &tracker, &result) ||
+        if (!verify_claims_and_track_best(host.states, options, round, minimum, maximum,
+                                          host.last_claims, verbose, &host.tracker, &result) ||
             result.found) {
             break;
         }
-        if (!track_round_finalists(states, options, round, verbose, &tracker, &result) ||
+        if (!track_round_finalists(host.states, options, round, verbose, &host.tracker,
+                                   &result) ||
             result.found) {
             break;
         }
-        restart_stagnant_chains(states, options, &result);
+        restart_stagnant_chains(host.states, options, &result);
+        if (!maybe_checkpoint_round(options, &result, host.states, false,
+                                    &checkpointed_round)) {
+            result.io_ok = false;
+            break;
+        }
+        if (interrupt_count != 0 && !result.found) {
+            result.interrupted = true;
+            break;
+        }
     }
+    if (!maybe_checkpoint_round(options, &result, host.states, true, &checkpointed_round)) {
+        result.io_ok = false;
+    }
+    if (interrupt_count != 0 && !result.found) result.interrupted = true;
     clock_gettime(CLOCK_MONOTONIC, &end);
     result.elapsed = elapsed_seconds(start, end);
-    free(last_claims);
-    free(seen_hashes);
+    cleanup_farm_host(&host);
     return result;
 }
 
@@ -597,13 +918,153 @@ static bool restart_path_selftest(const MetalFarm *farm, uint64_t seed) {
                        .iterations_per_round = 1,
                        .max_rounds = 6,
                        .rng_seed = seed};
-    FarmResult result = run_farm(farm, &options, false, false);
+    FarmResult result = run_farm(farm, &options, NULL, false, false);
     if (!result.invariant_ok || result.restarts == 0) {
         fprintf(stderr, "selftest: stagnant-chain restart path FAILED\n");
         return false;
     }
     printf("selftest: stagnant-chain restart path fired (%" PRIu64 " restarts)\n",
            result.restarts);
+    return true;
+}
+
+static bool make_temporary_path(char path[64]) {
+    (void)snprintf(path, 64, "/tmp/ramsey-farm-selftest-XXXXXX");
+    int fd = mkstemp(path);
+    if (fd < 0) return false;
+    bool ok = close(fd) == 0 && unlink(path) == 0;
+    return ok;
+}
+
+static bool patch_checkpoint(const char *path, off_t offset, const void *value, size_t size) {
+    int fd = open(path, O_WRONLY);
+    bool ok = fd >= 0 && pwrite(fd, value, size, offset) == (ssize_t)size && fsync(fd) == 0;
+    if (fd >= 0) (void)close(fd);
+    return ok;
+}
+
+static bool farm_summaries_equal(const FarmResult *left, const FarmResult *right) {
+    return left->best_sampled == right->best_sampled &&
+           left->best_exact == right->best_exact && left->rounds == right->rounds &&
+           left->chain_iterations == right->chain_iterations &&
+           left->claims_checked == right->claims_checked && left->restarts == right->restarts &&
+           left->batch_checked == right->batch_checked &&
+           memcmp(left->exact_graph.rows, right->exact_graph.rows,
+                  sizeof(left->exact_graph.rows)) == 0;
+}
+
+static bool checkpoint_rejection_selftest(const CheckpointData *valid,
+                                          const Options *expected) {
+    char paths[3][64];
+    for (int i = 0; i < 3; ++i) {
+        if (!make_temporary_path(paths[i]) ||
+            !write_checkpoint_image(paths[i], &valid->header, valid->states)) return false;
+    }
+    uint8_t wrong_magic = (uint8_t)'X';
+    uint32_t wrong_size = CHAIN_STATE_SIZE + 1;
+    uint32_t wrong_n = valid->header.n + 1;
+    bool patched = patch_checkpoint(paths[0], offsetof(CheckpointHeader, magic),
+                                    &wrong_magic, sizeof(wrong_magic)) &&
+                   patch_checkpoint(paths[1], offsetof(CheckpointHeader, chain_state_size),
+                                    &wrong_size, sizeof(wrong_size)) &&
+                   patch_checkpoint(paths[2], offsetof(CheckpointHeader, n),
+                                    &wrong_n, sizeof(wrong_n));
+    bool rejected = patched;
+    for (int i = 0; i < 3; ++i) {
+        Options options = *expected;
+        CheckpointData bad = {0};
+        if (load_checkpoint(paths[i], &options, &bad, false)) rejected = false;
+        free(bad.states);
+        (void)unlink(paths[i]);
+    }
+    return rejected;
+}
+
+static bool deterministic_resume_selftest(const MetalFarm *farm, uint64_t seed) {
+    char straight_path[64];
+    char split_path[64];
+    if (!make_temporary_path(straight_path) || !make_temporary_path(split_path)) return false;
+    /* (3,2,10) is unreachable, so all six deterministic test rounds must execute. */
+    Options base = {.t = 2, .n = 10, .chains = 32, .iterations_per_round = 16,
+                    .max_rounds = 6, .rng_seed = seed, .checkpoint_every = 3,
+                    .t_n_explicit = true, .chains_explicit = true,
+                    .iterations_explicit = true, .max_rounds_explicit = true,
+                    .seed_explicit = true};
+    Options straight_options = base;
+    straight_options.checkpoint_path = straight_path;
+    FarmResult straight = run_farm(farm, &straight_options, NULL, false, false);
+    Options first_options = base;
+    first_options.max_rounds = 3;
+    first_options.checkpoint_path = split_path;
+    FarmResult first = run_farm(farm, &first_options, NULL, false, false);
+    (void)first;
+    Options resumed_options = base;
+    resumed_options.checkpoint_every = 8;
+    resumed_options.checkpoint_path = split_path;
+    CheckpointData midpoint = {0};
+    bool ok = load_checkpoint(split_path, &resumed_options, &midpoint, false);
+    ok = ok && resumed_options.checkpoint_every == base.checkpoint_every;
+    FarmResult resumed = ok ? run_farm(farm, &resumed_options, &midpoint, false, false)
+                            : (FarmResult){0};
+    free(midpoint.states);
+    CheckpointData straight_data = {0};
+    CheckpointData resumed_data = {0};
+    Options straight_load = base;
+    Options resumed_load = base;
+    ok = ok && load_checkpoint(straight_path, &straight_load, &straight_data, false) &&
+         load_checkpoint(split_path, &resumed_load, &resumed_data, false);
+    size_t bytes = (size_t)base.chains * sizeof(ChainState);
+    bool identical = ok && straight.io_ok && resumed.io_ok &&
+                     memcmp(straight_data.states, resumed_data.states, bytes) == 0 &&
+                     farm_summaries_equal(&straight, &resumed);
+    bool rejected = ok && checkpoint_rejection_selftest(&straight_data, &base);
+    free(straight_data.states);
+    free(resumed_data.states);
+    (void)unlink(straight_path);
+    (void)unlink(split_path);
+    if (!identical || !rejected) return false;
+    printf("selftest: straight and checkpoint/resume chain buffers are byte-identical\n");
+    printf("selftest: checkpoint/resume cumulative summaries agree\n");
+    printf("selftest: refused checkpoints with wrong magic, struct size, and n\n");
+    return true;
+}
+
+static bool interrupt_precedence_selftest(const MetalFarm *farm, uint64_t seed) {
+    char paused_path[64];
+    char found_path[64];
+    if (!make_temporary_path(paused_path) || !make_temporary_path(found_path)) return false;
+    Options paused = {.t = 2, .n = 10, .chains = 32, .iterations_per_round = 16,
+                      .max_rounds = 4, .rng_seed = seed, .checkpoint_every = 8,
+                      .checkpoint_path = paused_path};
+    interrupt_count = 0;
+    selftest_interrupt_at_round = 1;
+    FarmResult paused_result = run_farm(farm, &paused, NULL, false, false);
+    selftest_interrupt_at_round = 0;
+    interrupt_count = 0;
+    Options paused_load = paused;
+    CheckpointData paused_data = {0};
+    bool paused_ok = paused_result.interrupted && !paused_result.found &&
+                     load_checkpoint(paused_path, &paused_load, &paused_data, false);
+    free(paused_data.states);
+
+    Options winning = {.t = 5, .n = 13, .chains = 8192, .iterations_per_round = 512,
+                       .max_rounds = 1, .rng_seed = seed + 1, .checkpoint_every = 8,
+                       .checkpoint_path = found_path};
+    selftest_interrupt_at_round = 1;
+    FarmResult found_result = run_farm(farm, &winning, NULL, false, false);
+    selftest_interrupt_at_round = 0;
+    interrupt_count = 0;
+    Options found_load = winning;
+    CheckpointData found_data = {0};
+    bool found_ok = found_result.found && !found_result.interrupted && found_result.io_ok &&
+                    exact_witness(&found_result.graph, winning.t) &&
+                    load_checkpoint(found_path, &found_load, &found_data, false);
+    free(found_data.states);
+    (void)unlink(paused_path);
+    (void)unlink(found_path);
+    if (!paused_ok || !found_ok) return false;
+    printf("selftest: pending interrupt completed its round and wrote a checkpoint\n");
+    printf("selftest: verified witness won over a same-round pending interrupt\n");
     return true;
 }
 
@@ -621,7 +1082,7 @@ static bool run_selftest(const MetalFarm *farm, uint64_t seed) {
                            .iterations_per_round = 512,
                            .max_rounds = 24,
                            .rng_seed = seed + i};
-        FarmResult result = run_farm(farm, &options, true, false);
+        FarmResult result = run_farm(farm, &options, NULL, true, false);
         invariant_passed = invariant_passed && result.invariant_ok && result.batch_checked > 0;
         rng_passed = rng_passed && result.rng_distinct;
         if (!result.found || !exact_witness(&result.graph, options.t)) {
@@ -643,6 +1104,14 @@ static bool run_selftest(const MetalFarm *farm, uint64_t seed) {
     }
     printf("selftest: distinct seeds produced distinct GPU RNG streams\n");
     if (!restart_path_selftest(farm, seed + 2)) {
+        return false;
+    }
+    if (!deterministic_resume_selftest(farm, seed + 3)) {
+        fprintf(stderr, "selftest: deterministic checkpoint/resume checks FAILED\n");
+        return false;
+    }
+    if (!interrupt_precedence_selftest(farm, seed + 4)) {
+        fprintf(stderr, "selftest: interrupt precedence checks FAILED\n");
         return false;
     }
     printf("selftest: PASS\n");
@@ -697,7 +1166,7 @@ static bool run_benchmark(const MetalFarm *farm, const Options *base) {
     Options options = *base;
     options.t = 10;
     options.n = 40;
-    FarmResult gpu = run_farm(farm, &options, false, false);
+    FarmResult gpu = run_farm(farm, &options, NULL, false, false);
     if (!gpu.invariant_ok || gpu.elapsed <= 0.0) {
         return false;
     }
@@ -718,7 +1187,10 @@ static bool run_benchmark(const MetalFarm *farm, const Options *base) {
 static void usage(FILE *stream) {
     fprintf(stream,
             "usage: ramsey-farm t n [--chains N] [--iters-per-round K] "
-            "[--max-rounds R] [--rng-seed S]\n"
+            "[--max-rounds R] [--rng-seed S] [--checkpoint FILE] "
+            "[--checkpoint-every R]\n"
+            "       ramsey-farm --resume FILE [--checkpoint NEWFILE] [--max-rounds R]\n"
+            "       (--resume writes back to FILE unless --checkpoint overrides it)\n"
             "       ramsey-farm --selftest [--rng-seed S]\n"
             "       ramsey-farm --bench [--chains N] [--iters-per-round K] "
             "[--max-rounds R] [--rng-seed S]\n");
@@ -747,19 +1219,32 @@ static bool parse_options(int argc, char **argv, int start, bool selftest, Optio
         bool farm_budget = strcmp(name, "--chains") == 0 ||
                            strcmp(name, "--iters-per-round") == 0 ||
                            strcmp(name, "--max-rounds") == 0;
-        if (selftest && farm_budget) {
-            fprintf(stderr, "%s is not accepted with --selftest; selftest budgets are fixed\n",
-                    name);
+        bool campaign_option = farm_budget || strcmp(name, "--checkpoint") == 0 ||
+                               strcmp(name, "--checkpoint-every") == 0 ||
+                               strcmp(name, "--resume") == 0;
+        if (selftest && campaign_option) {
+            fprintf(stderr, "%s is not accepted with --selftest\n", name);
             return false;
         }
         if (strcmp(name, "--chains") == 0) {
             if (!parse_u32_option(value, &options->chains)) return false;
+            options->chains_explicit = true;
         } else if (strcmp(name, "--iters-per-round") == 0) {
             if (!parse_u32_option(value, &options->iterations_per_round)) return false;
+            options->iterations_explicit = true;
         } else if (strcmp(name, "--max-rounds") == 0) {
             if (!parse_u32_option(value, &options->max_rounds)) return false;
+            options->max_rounds_explicit = true;
         } else if (strcmp(name, "--rng-seed") == 0) {
             if (!parse_u64(value, &options->rng_seed)) return false;
+            options->seed_explicit = true;
+        } else if (strcmp(name, "--checkpoint") == 0) {
+            options->checkpoint_path = value;
+        } else if (strcmp(name, "--checkpoint-every") == 0) {
+            if (!parse_u32_option(value, &options->checkpoint_every)) return false;
+            options->checkpoint_every_explicit = true;
+        } else if (strcmp(name, "--resume") == 0) {
+            options->resume_path = value;
         } else {
             fprintf(stderr, "unknown option: %s\n", name);
             return false;
@@ -785,18 +1270,38 @@ int main(int argc, char **argv) {
                            .chains = benchmark ? 8192 : 4096,
                            .iterations_per_round = benchmark ? 512 : 1024,
                            .max_rounds = benchmark ? 4 : 60,
-                           .rng_seed = 1};
+                           .rng_seed = 1,
+                           .checkpoint_every = 8};
         int option_start = 2;
-        if (!selftest && !benchmark) {
+        bool resume_only = strcmp(argv[1], "--resume") == 0;
+        if (!selftest && !benchmark && !resume_only) {
             if (argc < 3 || !parse_int(argv[1], &options.t) ||
                 !parse_int(argv[2], &options.n)) {
                 usage(stderr);
                 return 2;
             }
+            options.t_n_explicit = true;
             option_start = 3;
+        } else if (resume_only) {
+            option_start = 1;
         }
         if (!parse_options(argc, argv, option_start, selftest, &options)) {
             usage(stderr);
+            return 2;
+        }
+        if (!selftest && !benchmark && options.resume_path == NULL && !options.t_n_explicit) {
+            usage(stderr);
+            return 2;
+        }
+        if (options.checkpoint_path == NULL && options.resume_path != NULL) {
+            options.checkpoint_path = options.resume_path;
+        }
+        if (options.checkpoint_every_explicit && options.checkpoint_path == NULL) {
+            fprintf(stderr, "--checkpoint-every requires --checkpoint or --resume\n");
+            return 2;
+        }
+        if (benchmark && (options.checkpoint_path != NULL || options.resume_path != NULL)) {
+            fprintf(stderr, "checkpoint and resume options are campaign-only\n");
             return 2;
         }
         if (!selftest && !benchmark &&
@@ -805,8 +1310,14 @@ int main(int argc, char **argv) {
             return 2;
         }
 
+        CheckpointData resume = {0};
+        if (options.resume_path != NULL &&
+            !load_checkpoint(options.resume_path, &options, &resume, true)) {
+            return 2;
+        }
         MetalFarm farm;
         if (!make_metal_farm(&farm)) {
+            free(resume.states);
             return 1;
         }
         printf("Metal device: %s\n", farm.device.name.UTF8String);
@@ -817,11 +1328,18 @@ int main(int argc, char **argv) {
             return run_benchmark(&farm, &options) ? 0 : 1;
         }
 
-        FarmResult result = run_farm(&farm, &options, false, true);
-        if (!result.invariant_ok) {
+        if (!install_signal_handler()) {
+            free(resume.states);
             return 1;
         }
-        printf("RESULT=%s\n", result.found ? "FOUND" : "NOT_FOUND");
+        FarmResult result = run_farm(&farm, &options,
+                                     options.resume_path == NULL ? NULL : &resume, false, true);
+        free(resume.states);
+        if (!result.invariant_ok || !result.io_ok) {
+            return 1;
+        }
+        printf("RESULT=%s\n", result.found ? "FOUND" :
+                                      (result.interrupted ? "INTERRUPTED" : "NOT_FOUND"));
         printf("BEST_SAMPLED_INDEPENDENCE=%d\n", result.best_sampled);
         if (result.best_exact <= options.n) {
             printf("BEST_EXACT_INDEPENDENCE=%d\n", result.best_exact);
@@ -845,6 +1363,6 @@ int main(int argc, char **argv) {
             printf("best-effort ofBits upper-triangular rows (NOT A WITNESS):\n");
             print_upper_rows(&result.exact_graph);
         }
-        return 1;
+        return result.interrupted ? INTERRUPTED_EXIT : 1;
     }
 }
