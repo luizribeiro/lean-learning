@@ -53,6 +53,29 @@ typedef struct {
 } ChainState;
 
 typedef struct {
+    int32_t add_bias;
+    int32_t remove_bias;
+    uint32_t random_skip;
+    uint32_t greedy_samples;
+    uint32_t tabu_tenure;
+    uint32_t growth_multiplier;
+    uint32_t stall_rounds;
+} Policy;
+
+#define POLICY_FIELDS(X) \
+    X(ADD_BIAS, add_bias, "add-bias", -1000000, 1000000, -640) \
+    X(REMOVE_BIAS, remove_bias, "remove-bias", -1000000, 1000000, 128) \
+    X(RANDOM_SKIP, random_skip, "random-skip", 1, UINT32_MAX, 8) \
+    X(GREEDY_SAMPLES, greedy_samples, "greedy-samples", 1, 1024, 8) \
+    X(TABU_TENURE, tabu_tenure, "tabu-tenure", 1, RECENT_FLIPS, 16) \
+    X(GROWTH_MULTIPLIER, growth_multiplier, "growth-multiplier", 1, 65535, 12) \
+    X(STALL_ROUNDS, stall_rounds, "stall-rounds", 1, UINT32_MAX, 3)
+
+#define POLICY_DEFAULT(tag, member, name, minimum, maximum, default_value) \
+    .member = default_value,
+#define DEFAULT_POLICY ((Policy){POLICY_FIELDS(POLICY_DEFAULT)})
+
+typedef struct {
     uint32_t n;
     uint32_t t;
     uint32_t chain_count;
@@ -62,11 +85,14 @@ typedef struct {
     uint32_t round;
     uint32_t padding;
     uint64_t seed;
+    Policy policy;
 } KernelParams;
 
 _Static_assert(sizeof(ChainState) == CHAIN_STATE_SIZE, "ChainState layout must match Metal");
 _Static_assert(offsetof(ChainState, rng) == 1536, "ChainState layout must match Metal");
-_Static_assert(sizeof(KernelParams) == 40, "KernelParams layout must match Metal");
+_Static_assert(sizeof(Policy) == 28, "Policy layout must match Metal");
+_Static_assert(offsetof(KernelParams, policy) == 40, "KernelParams layout must match Metal");
+_Static_assert(sizeof(KernelParams) == 72, "KernelParams layout must match Metal");
 
 typedef struct {
     int t;
@@ -76,6 +102,7 @@ typedef struct {
     uint32_t max_rounds;
     uint64_t rng_seed;
     uint32_t checkpoint_every;
+    Policy policy;
     const char *checkpoint_path;
     const char *resume_path;
     const char *journal_path;
@@ -174,11 +201,21 @@ static const char *const KERNEL_SOURCE =
     "  uint cursor;\n"
     "  uint claim_serial;\n"
     "};\n"
+    "// Keep this layout synchronized with host Policy and its 28-byte assert.\n"
+    "struct Policy {\n"
+    "  int add_bias; int remove_bias; uint random_skip; uint greedy_samples;\n"
+    "  uint tabu_tenure; uint growth_multiplier; uint stall_rounds;\n"
+    "};\n"
+    "// Keep this layout synchronized with host KernelParams and its 72-byte assert.\n"
     "struct KernelParams {\n"
     "  uint n; uint t; uint chain_count; uint iterations;\n"
     "  uint minimum_degree; uint maximum_degree; uint round; uint padding;\n"
     "  ulong seed;\n"
+    "  Policy policy;\n"
     "};\n"
+    "static_assert(sizeof(ChainState) == 1632);\n"
+    "static_assert(sizeof(Policy) == 28);\n"
+    "static_assert(sizeof(KernelParams) == 72);\n"
     "ulong mix64(ulong x) {\n"
     "  x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ul;\n"
     "  x ^= x >> 27; x *= 0x94d049bb133111ebul;\n"
@@ -215,8 +252,8 @@ static const char *const KERNEL_SOURCE =
     "  uint low = min(u, v); uint high = max(u, v);\n"
     "  return low * 64 + high + 1;\n"
     "}\n"
-    "bool is_recent(thread uint *recent, uint code) {\n"
-    "  for (uint i = 0; i < RECENT_FLIPS; ++i) if (recent[i] == code) return true;\n"
+    "bool is_recent(thread uint *recent, uint code, uint tenure) {\n"
+    "  for (uint i = 0; i < tenure; ++i) if (recent[i] == code) return true;\n"
     "  return false;\n"
     "}\n"
     "uint sample_independent(thread ulong *rows, uint n, thread ulong &rng,\n"
@@ -249,16 +286,15 @@ static const char *const KERNEL_SOURCE =
     "    for (uint i = 0; i < 16; ++i) recent[i] = 0;\n"
     "    cursor = 0; best = params.n + 1; stagnation = 0;\n"
     "    uint target = (params.minimum_degree + params.maximum_degree + 1) / 2;\n"
-    "    // n*n*12 is below the CPU's n*n*30 because thousands of GPU chains provide diversity.\n"
-    "    uint growth = params.n * params.n * 12;\n"
+    "    uint growth = params.n * params.n * params.policy.growth_multiplier;\n"
     "    for (uint pass = 0; pass < growth; ++pass) {\n"
     "      uint u = random_below(rng, params.n);\n"
     "      uint v = random_below(rng, params.n - 1); if (v >= u) ++v;\n"
     "      if (((rows[u] >> v) & 1ul) != 0 || (rows[u] & rows[v]) != 0) continue;\n"
     "      uint du = popcount(rows[u]); uint dv = popcount(rows[v]);\n"
     "      if (du >= params.maximum_degree || dv >= params.maximum_degree) continue;\n"
-    "      // The & 7 case skips target-degree steering one time in eight to diversify starts.\n"
-    "      if (du < target || dv < target || (next_rng(rng) & 7ul) == 0) flip_edge(rows, u, v);\n"
+    "      if (du < target || dv < target ||\n"
+    "          next_rng(rng) % ulong(params.policy.random_skip) == 0) flip_edge(rows, u, v);\n"
     "    }\n"
     "  } else {\n"
     "    for (uint i = 0; i < 64; ++i) rows[i] = state.rows[i];\n"
@@ -266,7 +302,7 @@ static const char *const KERNEL_SOURCE =
     "  }\n"
     "  for (uint iteration = 0; iteration < params.iterations; ++iteration) {\n"
     "    ulong violation = 0; uint violation_size = 0;\n"
-    "    for (uint sample = 0; sample < 8; ++sample) {\n"
+    "    for (uint sample = 0; sample < params.policy.greedy_samples; ++sample) {\n"
     "      ulong chosen = 0; uint size = sample_independent(rows, params.n, rng, chosen);\n"
     "      if (size > violation_size) { violation = chosen; violation_size = size; }\n"
     "    }\n"
@@ -279,7 +315,7 @@ static const char *const KERNEL_SOURCE =
     "      for (uint i = 0; i < 64; ++i) state.claim_rows[i] = rows[i];\n"
     "      continue;\n"
     "    }\n"
-    "    // Fixed-point -640/128 and *32 replace CPU float temperature; empirically tuned.\n"
+    "    // Fixed-point biases and *32 replace CPU float temperature.\n"
     "    int best_score = 0x7fffffff; uint move_u = 0; uint move_v = 0; bool found = false;\n"
     "    ulong left = violation;\n"
     "    while (left != 0) {\n"
@@ -288,8 +324,8 @@ static const char *const KERNEL_SOURCE =
     "        uint v = ctz(right); right &= right - 1; ulong common = rows[u] & rows[v];\n"
     "        if (common == 0) {\n"
     "          uint code = edge_code(u, v);\n"
-    "          if (!is_recent(recent, code)) {\n"
-    "            int score = -640 + 32 * edge_penalty_delta(rows, u, v, true,\n"
+    "          if (!is_recent(recent, code, params.policy.tabu_tenure)) {\n"
+    "            int score = params.policy.add_bias + 32 * edge_penalty_delta(rows, u, v, true,\n"
     "                         params.minimum_degree, params.maximum_degree)\n"
     "                         + int(next_rng(rng) & 31ul);\n"
     "            if (!found || score < best_score) {\n"
@@ -302,8 +338,8 @@ static const char *const KERNEL_SOURCE =
     "            uint endpoints[2] = {u, v};\n"
     "            for (uint side = 0; side < 2; ++side) {\n"
     "              uint endpoint = endpoints[side]; uint code = edge_code(endpoint, blocker);\n"
-    "              if (is_recent(recent, code)) continue;\n"
-    "              int score = 128 + 32 * edge_penalty_delta(rows, endpoint, blocker, false,\n"
+    "              if (is_recent(recent, code, params.policy.tabu_tenure)) continue;\n"
+    "              int score = params.policy.remove_bias + 32 * edge_penalty_delta(rows, endpoint, blocker, false,\n"
     "                           params.minimum_degree, params.maximum_degree)\n"
     "                           + int(next_rng(rng) & 31ul);\n"
     "              if (!found || score < best_score) {\n"
@@ -316,7 +352,7 @@ static const char *const KERNEL_SOURCE =
     "    }\n"
     "    if (found) {\n"
     "      flip_edge(rows, move_u, move_v);\n"
-    "      recent[cursor & 15] = edge_code(move_u, move_v); ++cursor;\n"
+    "      recent[cursor % params.policy.tabu_tenure] = edge_code(move_u, move_v); ++cursor;\n"
     "    } else {\n"
     "      for (uint i = 0; i < 16; ++i) recent[i] = 0;\n"
     "    }\n"
@@ -777,8 +813,8 @@ static bool track_round_finalists(const ChainState *states, const Options *optio
 
 static void restart_stagnant_chains(ChainState *states, const Options *options,
                                     FarmResult *result) {
-    /* Three full rounds without a sampled improvement balance continuity with fresh starts. */
-    uint64_t stall_limit = (uint64_t)options->iterations_per_round * 3;
+    uint64_t stall_limit = (uint64_t)options->iterations_per_round *
+                           options->policy.stall_rounds;
     for (uint32_t chain = 0; chain < options->chains; ++chain) {
         if (states[chain].stagnation > stall_limit) {
             states[chain].initialized = 0;
@@ -878,7 +914,8 @@ static FarmResult run_farm(const MetalFarm *farm, const Options *options,
                                .maximum_degree = (uint32_t)maximum,
                                .round = round,
                                .padding = 0,
-                               .seed = options->rng_seed};
+                               .seed = options->rng_seed,
+                               .policy = options->policy};
         if (!dispatch_round(farm, host.buffer, &params)) {
             result.invariant_ok = false;
             break;
@@ -951,7 +988,8 @@ static bool restart_path_selftest(const MetalFarm *farm, uint64_t seed) {
                        .chains = 16,
                        .iterations_per_round = 1,
                        .max_rounds = 6,
-                       .rng_seed = seed};
+                       .rng_seed = seed,
+                       .policy = DEFAULT_POLICY};
     FarmResult result = run_farm(farm, &options, NULL, false, false);
     if (!result.invariant_ok || result.restarts == 0) {
         fprintf(stderr, "selftest: stagnant-chain restart path FAILED\n");
@@ -1014,6 +1052,41 @@ static bool checkpoint_rejection_selftest(const CheckpointData *valid,
     return rejected;
 }
 
+static bool default_policy_identity_selftest(const MetalFarm *farm, uint64_t seed) {
+    char default_path[64];
+    char legacy_path[64];
+    if (!make_temporary_path(default_path) || !make_temporary_path(legacy_path)) return false;
+    Options defaults = {.t = 2, .n = 10, .chains = 32, .iterations_per_round = 16,
+                        .max_rounds = 2, .rng_seed = seed, .checkpoint_every = 2,
+                        .policy = DEFAULT_POLICY, .checkpoint_path = default_path};
+    Options legacy = defaults;
+    legacy.policy = (Policy){.add_bias = -640, .remove_bias = 128, .random_skip = 8,
+                             .greedy_samples = 8, .tabu_tenure = 16,
+                             .growth_multiplier = 12, .stall_rounds = 3};
+    legacy.checkpoint_path = legacy_path;
+    FarmResult default_result = run_farm(farm, &defaults, NULL, false, false);
+    FarmResult legacy_result = run_farm(farm, &legacy, NULL, false, false);
+    CheckpointData default_data = {0};
+    CheckpointData legacy_data = {0};
+    Options default_load = defaults;
+    Options legacy_load = legacy;
+    bool loaded = load_checkpoint(default_path, &default_load, &default_data, false) &&
+                  load_checkpoint(legacy_path, &legacy_load, &legacy_data, false);
+    size_t bytes = (size_t)defaults.chains * sizeof(ChainState);
+    bool identical = loaded && default_result.invariant_ok && legacy_result.invariant_ok &&
+                     farm_summaries_equal(&default_result, &legacy_result) &&
+                     memcmp(&default_data.header, &legacy_data.header,
+                            sizeof(default_data.header)) == 0 &&
+                     memcmp(default_data.states, legacy_data.states, bytes) == 0;
+    free(default_data.states);
+    free(legacy_data.states);
+    (void)unlink(default_path);
+    (void)unlink(legacy_path);
+    if (!identical) return false;
+    printf("selftest: default policy matches the documented v1 constants byte-identically\n");
+    return true;
+}
+
 static bool deterministic_resume_selftest(const MetalFarm *farm, uint64_t seed) {
     char straight_path[64];
     char split_path[64];
@@ -1021,6 +1094,7 @@ static bool deterministic_resume_selftest(const MetalFarm *farm, uint64_t seed) 
     /* (3,2,10) is unreachable, so all six deterministic test rounds must execute. */
     Options base = {.t = 2, .n = 10, .chains = 32, .iterations_per_round = 16,
                     .max_rounds = 6, .rng_seed = seed, .checkpoint_every = 3,
+                    .policy = DEFAULT_POLICY,
                     .t_n_explicit = true, .chains_explicit = true,
                     .iterations_explicit = true, .max_rounds_explicit = true,
                     .seed_explicit = true};
@@ -1071,7 +1145,7 @@ static bool interrupt_precedence_selftest(const MetalFarm *farm, uint64_t seed) 
         !make_temporary_path(journal_path)) return false;
     Options paused = {.t = 2, .n = 10, .chains = 32, .iterations_per_round = 16,
                       .max_rounds = 4, .rng_seed = seed, .checkpoint_every = 8,
-                      .checkpoint_path = paused_path};
+                      .policy = DEFAULT_POLICY, .checkpoint_path = paused_path};
     interrupt_count = 0;
     selftest_interrupt_at_round = 1;
     FarmResult paused_result = run_farm(farm, &paused, NULL, false, false);
@@ -1085,6 +1159,7 @@ static bool interrupt_precedence_selftest(const MetalFarm *farm, uint64_t seed) 
 
     Options winning = {.t = 5, .n = 13, .chains = 8192, .iterations_per_round = 512,
                        .max_rounds = 1, .rng_seed = seed + 1, .checkpoint_every = 8,
+                       .policy = DEFAULT_POLICY,
                        .checkpoint_path = found_path, .journal_path = journal_path};
     selftest_interrupt_at_round = 1;
     selftest_fail_journal_append = true;
@@ -1133,7 +1208,8 @@ static bool journal_selftest(const MetalFarm *farm, uint64_t seed) {
     char path[64];
     if (!make_temporary_path(path)) return false;
     Options options = {.t = 10, .n = 40, .chains = 1024, .iterations_per_round = 256,
-                       .max_rounds = 6, .rng_seed = seed, .journal_path = path};
+                       .max_rounds = 6, .rng_seed = seed, .policy = DEFAULT_POLICY,
+                       .journal_path = path};
     FarmResult result = run_farm(farm, &options, NULL, false, false);
     bool ok = result.invariant_ok && result.io_ok &&
               journal_file_is_strict(path, result.journal_entries);
@@ -1148,6 +1224,10 @@ static bool run_selftest(const MetalFarm *farm, uint64_t seed) {
     if (!trust_boundary_selftest()) {
         return false;
     }
+    if (!default_policy_identity_selftest(farm, seed + 7)) {
+        fprintf(stderr, "selftest: default policy identity check FAILED\n");
+        return false;
+    }
     const int targets[][2] = {{5, 13}, {6, 17}};
     bool invariant_passed = true;
     bool rng_passed = true;
@@ -1157,7 +1237,8 @@ static bool run_selftest(const MetalFarm *farm, uint64_t seed) {
                            .chains = 4096,
                            .iterations_per_round = 512,
                            .max_rounds = 24,
-                           .rng_seed = seed + i};
+                           .rng_seed = seed + i,
+                           .policy = DEFAULT_POLICY};
         FarmResult result = run_farm(farm, &options, NULL, true, false);
         invariant_passed = invariant_passed && result.invariant_ok && result.batch_checked > 0;
         rng_passed = rng_passed && result.rng_distinct;
@@ -1291,11 +1372,11 @@ static bool parse_u32_option(const char *text, uint32_t *value) {
 
 static bool parse_options(int argc, char **argv, int start, bool selftest, Options *options) {
     for (int i = start; i < argc; ++i) {
+        const char *name = argv[i];
         if (i + 1 >= argc) {
             fprintf(stderr, "missing value after %s\n", argv[i]);
             return false;
         }
-        const char *name = argv[i];
         const char *value = argv[++i];
         bool farm_budget = strcmp(name, "--chains") == 0 ||
                            strcmp(name, "--iters-per-round") == 0 ||
@@ -1354,7 +1435,8 @@ int main(int argc, char **argv) {
                            .iterations_per_round = benchmark ? 512 : 1024,
                            .max_rounds = benchmark ? 4 : 60,
                            .rng_seed = 1,
-                           .checkpoint_every = 8};
+                           .checkpoint_every = 8,
+                           .policy = DEFAULT_POLICY};
         int option_start = 2;
         bool resume_only = strcmp(argv[1], "--resume") == 0;
         if (!selftest && !benchmark && !resume_only) {
