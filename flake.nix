@@ -1,5 +1,5 @@
 {
-  description = "A minimal Lean 4 learning environment";
+  description = "Lean 4 learning environment";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -21,35 +21,9 @@
         in
         {
           default = pkgs.mkShell {
-            packages = [ pkgs.lean4 ];
-          };
-        }
-      );
-
-      checks = forAllSystems (
-        system:
-        let
-          pkgs = nixpkgs.legacyPackages.${system};
-        in
-        {
-          default = pkgs.stdenvNoCC.mkDerivation {
-            name = "lean-learning-check";
-            src = ./.;
-            nativeBuildInputs = [ pkgs.lean4 ];
-            dontConfigure = true;
-
-            buildPhase = ''
-              runHook preBuild
-              lean -o Main.olean Main.lean
-              runHook postBuild
-            '';
-
-            installPhase = ''
-              runHook preInstall
-              mkdir -p "$out"
-              cp Main.olean "$out/"
-              runHook postInstall
-            '';
+            # elan reads lean-toolchain to install the exact Lean/Lake
+            # version Mathlib pins.
+            packages = [ pkgs.elan ];
           };
         }
       );

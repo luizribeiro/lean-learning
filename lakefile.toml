@@ -1,0 +1,21 @@
+name = "LeanLearning"
+version = "0.1.0"
+keywords = ["math"]
+defaultTargets = ["LeanLearning"]
+
+[leanOptions]
+pp.unicode.fun = true # pretty-prints `fun a ↦ b`
+relaxedAutoImplicit = false
+weak.linter.mathlibStandardSet = true
+# Copyright headers and module doc-strings are Mathlib contribution
+# conventions; not required for learning exercises.
+weak.linter.style.header = false
+maxSynthPendingDepth = 3
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "v4.34.0-rc1"
+
+[[lean_lib]]
+name = "LeanLearning"

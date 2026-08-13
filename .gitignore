@@ -1,6 +1,3 @@
-*.olean
-*.ilean
-*.c
-*.out
-result
+/.lake
 .direnv/
+result
