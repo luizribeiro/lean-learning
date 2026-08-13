@@ -82,7 +82,7 @@ eight greedy samples and a small recent-flip ring, while the CPU 5a implementati
 samples with augmentation and its full tabu bookkeeping.
 These are point-in-time measurements and are expected to drift as the search heuristics evolve.
 
-### Search policies
+### Search policies and standardized trials
 
 The farm's search policy can be loaded from a text file with `--policy FILE`. Each nonblank,
 non-comment line is one `key value` pair; unknown keys, malformed lines, and values outside the
@@ -103,6 +103,19 @@ Every key also has an individual CLI form, such as `--policy-greedy-samples 12`.
 forms override policy-file values regardless of argument order. With no policy options, all seven
 defaults reproduce the original hardcoded behavior.
 
+`--trial` runs a bounded fitness trial and writes only one record to standard output. Trials
+require explicit `t n`, `--chains`, `--iters-per-round`, `--max-rounds`, and `--rng-seed` values,
+and cannot be combined with checkpoint, resume, journal, selftest, or benchmark modes. The record
+has this stable schema:
+
+```text
+TRIAL target=(3,t,n) policy_hash=H chains=N seed=Z rounds=R iters=I best_exact=E first_round_at_best=F elapsed=S claims=C
+```
+
+The search trajectory, policy hash, best exact value, first-best round, and claim count are
+deterministic for the same executable, device, seed, budget, and policy. `elapsed` is measured wall
+time and naturally varies between executions.
+
 For example, save a policy as `explore.policy`:
 
 ```text
@@ -112,10 +125,10 @@ tabu-tenure 10
 random-skip 6
 ```
 
-Then run `(3,8,27)`, overriding the file's sample count on the CLI:
+Then run a standardized `(3,8,27)` comparison, overriding the file's sample count on the CLI:
 
 ```sh
-./ramsey-farm 8 27 --chains 4096 --iters-per-round 256 --max-rounds 8 \
+./ramsey-farm 8 27 --trial --chains 4096 --iters-per-round 256 --max-rounds 8 \
   --rng-seed 20260813 --policy explore.policy --policy-greedy-samples 16
 ```
 

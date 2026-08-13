@@ -139,6 +139,7 @@ typedef struct {
     bool max_rounds_explicit;
     bool seed_explicit;
     bool checkpoint_every_explicit;
+    bool trial;
     uint32_t policy_explicit_mask;
     uint32_t policy_cli_override_mask;
     Policy policy_cli_overrides;
@@ -154,6 +155,7 @@ typedef struct {
     int best_exact;
     uint64_t chain_iterations;
     uint32_t rounds;
+    uint32_t first_round_at_best;
     uint64_t claims_checked;
     uint64_t batch_checked;
     uint64_t restarts;
@@ -176,6 +178,7 @@ typedef struct {
     uint32_t checkpoint_every;
     uint32_t best_sampled;
     uint32_t best_exact;
+    uint32_t first_round_at_best;
     Policy policy;
     uint32_t reserved;
     uint64_t rng_seed;
@@ -213,6 +216,8 @@ typedef struct {
     FILE *journal;
 } FarmHost;
 
+static bool format_trial_line(char *line, size_t capacity, const Options *options,
+                              const FarmResult *result, double elapsed);
 static bool load_policy_file(const char *path, Policy *policy, uint32_t *mask, bool report);
 
 static const char *const KERNEL_SOURCE =
@@ -466,6 +471,18 @@ static bool policies_match_masked(const Policy *left, const Policy *right, uint3
     return true;
 }
 
+static uint64_t policy_hash(const Policy *policy) {
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (size_t field = 0; field < POLICY_FIELD_COUNT; ++field) {
+        uint32_t value = (uint32_t)policy_field_value(policy, &POLICY_FIELD_TABLE[field]);
+        for (unsigned shift = 0; shift < 32; shift += 8) {
+            hash ^= (value >> shift) & UINT32_C(0xff);
+            hash *= UINT64_C(1099511628211);
+        }
+    }
+    return hash;
+}
+
 static void handle_sigint(int signal_number) {
     (void)signal_number;
     if (interrupt_count != 0) {
@@ -524,6 +541,7 @@ static CheckpointHeader make_checkpoint_header(const Options *options,
     header.checkpoint_every = options->checkpoint_every;
     header.best_sampled = (uint32_t)result->best_sampled;
     header.best_exact = (uint32_t)result->best_exact;
+    header.first_round_at_best = result->first_round_at_best;
     header.policy = options->policy;
     header.rng_seed = options->rng_seed;
     header.completed_rounds = result->rounds;
@@ -581,6 +599,7 @@ static bool validate_checkpoint_header(const CheckpointHeader *header, off_t fil
                   header->t >= 2 && header->t <= header->n && header->chain_count != 0 &&
                   header->iterations_per_round != 0 && header->checkpoint_every != 0 &&
                   header->completed_rounds <= UINT32_MAX &&
+                  header->first_round_at_best <= header->completed_rounds &&
                   policy_valid(&header->policy, false);
     uint64_t expected = sizeof(*header) +
                         (uint64_t)header->chain_count * header->chain_state_size;
@@ -675,6 +694,7 @@ static void restore_checkpoint_result(const CheckpointHeader *header, FarmResult
     result->best_sampled = (int)header->best_sampled;
     result->best_exact = (int)header->best_exact;
     result->rounds = (uint32_t)header->completed_rounds;
+    result->first_round_at_best = header->first_round_at_best;
     result->chain_iterations = header->chain_iterations;
     result->claims_checked = header->claims_checked;
     result->restarts = header->restart_count;
@@ -818,6 +838,7 @@ static bool measure_finalist(const Graph *graph, int sampled, const Options *opt
     }
     if (exact < result->best_exact) {
         result->best_exact = exact;
+        result->first_round_at_best = round + 1;
         result->exact_graph = *graph;
         if (verbose) {
             printf("round=%u best-exact-independence=%d (CPU verified)\n", round + 1, exact);
@@ -1097,6 +1118,7 @@ static bool patch_checkpoint(const char *path, off_t offset, const void *value, 
 static bool farm_summaries_equal(const FarmResult *left, const FarmResult *right) {
     return left->best_sampled == right->best_sampled &&
            left->best_exact == right->best_exact && left->rounds == right->rounds &&
+           left->first_round_at_best == right->first_round_at_best &&
            left->chain_iterations == right->chain_iterations &&
            left->claims_checked == right->claims_checked && left->restarts == right->restarts &&
            left->batch_checked == right->batch_checked &&
@@ -1217,6 +1239,66 @@ static bool default_policy_identity_selftest(const MetalFarm *farm, uint64_t see
     (void)unlink(legacy_path);
     if (!identical) return false;
     printf("selftest: default policy matches the documented v1 constants byte-identically\n");
+    return true;
+}
+
+static bool trial_options_valid(const Options *options, bool selftest, bool benchmark,
+                                bool report) {
+    if (!options->trial) return true;
+    if (!options->t_n_explicit || !options->chains_explicit ||
+        !options->iterations_explicit || !options->max_rounds_explicit ||
+        !options->seed_explicit) {
+        if (report) {
+            fprintf(stderr, "--trial requires explicit t, n, --chains, --iters-per-round, "
+                            "--max-rounds, and --rng-seed\n");
+        }
+        return false;
+    }
+    if (selftest || benchmark || options->resume_path != NULL ||
+        options->checkpoint_path != NULL || options->journal_path != NULL) {
+        if (report) {
+            fprintf(stderr, "--trial cannot be combined with selftest, bench, checkpoint, "
+                            "resume, or journal modes\n");
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool trial_determinism_selftest(const MetalFarm *farm, uint64_t seed) {
+    Options options = {.t = 2, .n = 10, .chains = 32, .iterations_per_round = 16,
+                       .max_rounds = 2, .rng_seed = seed, .policy = DEFAULT_POLICY,
+                       .t_n_explicit = true, .chains_explicit = true,
+                       .iterations_explicit = true, .max_rounds_explicit = true,
+                       .seed_explicit = true, .trial = true};
+    Options missing_seed = options;
+    missing_seed.seed_explicit = false;
+    Options with_journal = options;
+    with_journal.journal_path = "finalists.log";
+    bool validation_ok = trial_options_valid(&options, false, false, false) &&
+                         !trial_options_valid(&missing_seed, false, false, false) &&
+                         !trial_options_valid(&with_journal, false, false, false) &&
+                         !trial_options_valid(&options, true, false, false) &&
+                         !trial_options_valid(&options, false, true, false);
+    FarmResult first = run_farm(farm, &options, NULL, false, false);
+    FarmResult second = run_farm(farm, &options, NULL, false, false);
+    char first_line[256];
+    char second_line[256];
+    char trial_identity[64];
+    int identity_length = snprintf(trial_identity, sizeof(trial_identity),
+                                   " chains=%u seed=%" PRIu64 " ", options.chains,
+                                   options.rng_seed);
+    bool identical = validation_ok && first.invariant_ok && second.invariant_ok &&
+                     farm_summaries_equal(&first, &second) &&
+                     format_trial_line(first_line, sizeof(first_line), &options, &first, 0.0) &&
+                     format_trial_line(second_line, sizeof(second_line), &options, &second, 0.0) &&
+                     identity_length >= 0 && (size_t)identity_length < sizeof(trial_identity) &&
+                     strstr(first_line, trial_identity) != NULL &&
+                     strcmp(first_line, second_line) == 0;
+    if (!identical) return false;
+    printf("selftest: trial validation rejected missing seed, journal, selftest, and bench "
+           "combinations\n");
+    printf("selftest: same seed and policy produced identical canonical TRIAL lines\n");
     return true;
 }
 
@@ -1374,6 +1456,10 @@ static bool run_selftest(const MetalFarm *farm, uint64_t seed) {
         fprintf(stderr, "selftest: default policy identity check FAILED\n");
         return false;
     }
+    if (!trial_determinism_selftest(farm, seed + 8)) {
+        fprintf(stderr, "selftest: trial determinism check FAILED\n");
+        return false;
+    }
     const int targets[][2] = {{5, 13}, {6, 17}};
     bool invariant_passed = true;
     bool rng_passed = true;
@@ -1491,6 +1577,25 @@ static bool run_benchmark(const MetalFarm *farm, const Options *base) {
     return true;
 }
 
+static bool format_trial_line(char *line, size_t capacity, const Options *options,
+                              const FarmResult *result, double elapsed) {
+    int length = snprintf(line, capacity, "TRIAL target=(3,%d,%d) policy_hash=%016" PRIx64
+                         " chains=%u seed=%" PRIu64 " rounds=%u iters=%u best_exact=%d "
+                         "first_round_at_best=%u elapsed=%.6f claims=%" PRIu64 "\n",
+                         options->t, options->n, policy_hash(&options->policy), options->chains,
+                         options->rng_seed, result->rounds, options->iterations_per_round,
+                         result->best_exact,
+                         result->first_round_at_best, elapsed, result->claims_checked);
+    return length >= 0 && (size_t)length < capacity;
+}
+
+static bool print_trial_line(FILE *stream, const Options *options, const FarmResult *result,
+                             double elapsed) {
+    char line[256];
+    if (!format_trial_line(line, sizeof(line), options, result, elapsed)) return false;
+    return fputs(line, stream) >= 0;
+}
+
 static void usage(FILE *stream) {
     fprintf(stream,
             "usage: ramsey-farm t n [--chains N] [--iters-per-round K] "
@@ -1500,6 +1605,8 @@ static void usage(FILE *stream) {
             "       ramsey-farm --resume FILE [--checkpoint NEWFILE] [--max-rounds R] "
             "[--journal FILE] [--policy FILE] [--policy-KEY VALUE]\n"
             "       (--resume writes back to FILE unless --checkpoint overrides it)\n"
+            "       ramsey-farm t n --trial --chains N --iters-per-round K "
+            "--max-rounds R --rng-seed S [--policy FILE] [--policy-KEY VALUE]\n"
             "       ramsey-farm --selftest [--rng-seed S]\n"
             "       ramsey-farm --bench [--chains N] [--iters-per-round K] "
             "[--max-rounds R] [--rng-seed S] [--policy FILE] [--policy-KEY VALUE]\n"
@@ -1590,6 +1697,14 @@ static void apply_policy_overrides(Options *options) {
 static bool parse_options(int argc, char **argv, int start, bool selftest, Options *options) {
     for (int i = start; i < argc; ++i) {
         const char *name = argv[i];
+        if (strcmp(name, "--trial") == 0) {
+            if (selftest) {
+                fprintf(stderr, "--trial is not accepted with --selftest\n");
+                return false;
+            }
+            options->trial = true;
+            continue;
+        }
         if (i + 1 >= argc) {
             fprintf(stderr, "missing value after %s\n", argv[i]);
             return false;
@@ -1688,6 +1803,9 @@ int main(int argc, char **argv) {
         if (options.checkpoint_path == NULL && options.resume_path != NULL) {
             options.checkpoint_path = options.resume_path;
         }
+        if (!trial_options_valid(&options, selftest, benchmark, true)) {
+            return 2;
+        }
         if (options.checkpoint_every_explicit && options.checkpoint_path == NULL) {
             fprintf(stderr, "--checkpoint-every requires --checkpoint or --resume\n");
             return 2;
@@ -1713,7 +1831,7 @@ int main(int argc, char **argv) {
             free(resume.states);
             return 1;
         }
-        printf("Metal device: %s\n", farm.device.name.UTF8String);
+        if (!options.trial) printf("Metal device: %s\n", farm.device.name.UTF8String);
         if (selftest) {
             return run_selftest(&farm, options.rng_seed) ? 0 : 1;
         }
@@ -1726,8 +1844,14 @@ int main(int argc, char **argv) {
             return 1;
         }
         FarmResult result = run_farm(&farm, &options,
-                                     options.resume_path == NULL ? NULL : &resume, false, true);
+                                     options.resume_path == NULL ? NULL : &resume, false,
+                                     !options.trial);
         free(resume.states);
+        if (options.trial) {
+            if (!result.invariant_ok || !result.io_ok) return 1;
+            if (!print_trial_line(stdout, &options, &result, result.elapsed)) return 1;
+            return result.interrupted ? INTERRUPTED_EXIT : 0;
+        }
         if (!result.invariant_ok || !result.io_ok) {
             return 1;
         }
