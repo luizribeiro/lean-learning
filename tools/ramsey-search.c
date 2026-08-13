@@ -1,0 +1,541 @@
+/*
+ * Build: cc -std=c11 -O2 -Wall -Wextra -Werror -o ramsey-search tools/ramsey-search.c
+ */
+
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+enum { MAX_VERTICES = 64 };
+
+typedef struct {
+    int n;
+    uint64_t rows[MAX_VERTICES];
+} Graph;
+
+typedef struct {
+    uint64_t graph_cliques;
+    uint64_t complement_cliques;
+} Objective;
+
+typedef struct {
+    int s;
+    int t;
+    int n;
+    uint64_t restarts;
+    uint64_t max_iters;
+    uint64_t rng_seed;
+    uint64_t tabu_tenure;
+    uint64_t seed_perturb;
+    double temperature;
+    uint64_t s_weight;
+    uint64_t t_weight;
+    const char *seed_file;
+} Options;
+
+typedef struct {
+    uint64_t state;
+} Rng;
+
+typedef struct {
+    Graph best_graph;
+    Objective best_objective;
+    uint64_t iterations;
+    uint64_t best_iteration;
+    uint64_t best_restart;
+    bool found;
+} SearchResult;
+
+typedef struct {
+    int u;
+    int v;
+} VertexPair;
+
+typedef struct {
+    int u;
+    int v;
+    int64_t s_delta;
+    int64_t t_delta;
+    double score;
+    bool found;
+} Move;
+
+static uint64_t full_mask(int n) {
+    return n == 64 ? UINT64_MAX : (UINT64_C(1) << n) - 1;
+}
+
+static Rng make_rng(uint64_t seed) {
+    /* Xorshift64's zero state is absorbing, so zero selects a fixed nonzero state. */
+    return (Rng){.state = seed == 0 ? UINT64_C(0x9e3779b97f4a7c15) : seed};
+}
+
+static uint64_t rng_next(Rng *rng) {
+    uint64_t x = rng->state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    rng->state = x;
+    return x * UINT64_C(2685821657736338717);
+}
+
+static double rng_unit(Rng *rng) {
+    return (double)(rng_next(rng) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static uint64_t neighbors(const Graph *graph, int vertex, bool complement) {
+    uint64_t mask = graph->rows[vertex];
+    if (complement) {
+        mask = ~mask;
+    }
+    return mask & full_mask(graph->n) & ~(UINT64_C(1) << vertex);
+}
+
+static uint64_t count_cliques_mask(const Graph *graph, uint64_t candidates, int size,
+                                   bool complement) {
+    uint64_t count = 0;
+
+    if (size == 0) {
+        return 1;
+    }
+    if (__builtin_popcountll(candidates) < size) {
+        return 0;
+    }
+    while (candidates != 0) {
+        /* Removing the lowest candidate before recursion gives every clique one ordering. */
+        int vertex = __builtin_ctzll(candidates);
+        candidates &= candidates - 1;
+        count += count_cliques_mask(graph, candidates & neighbors(graph, vertex, complement),
+                                    size - 1, complement);
+    }
+    return count;
+}
+
+static uint64_t count_cliques(const Graph *graph, int size, bool complement) {
+    return count_cliques_mask(graph, full_mask(graph->n), size, complement);
+}
+
+static Objective objective(const Graph *graph, int s, int t) {
+    Objective value;
+    value.graph_cliques = count_cliques(graph, s, false);
+    value.complement_cliques = count_cliques(graph, t, true);
+    return value;
+}
+
+static uint64_t weighted_objective(Objective value, const Options *options) {
+    return options->s_weight * value.graph_cliques +
+           options->t_weight * value.complement_cliques;
+}
+
+static int64_t edge_delta(const Graph *graph, int u, int v, int size, bool complement) {
+    uint64_t common = neighbors(graph, u, complement) & neighbors(graph, v, complement);
+    /* XOR with complement selects whether flipping removes or creates relation cliques. */
+    bool relation_has_edge = ((graph->rows[u] >> v) & UINT64_C(1)) != (uint64_t)complement;
+    uint64_t containing = count_cliques_mask(graph, common, size - 2, complement);
+    return relation_has_edge ? -(int64_t)containing : (int64_t)containing;
+}
+
+static void flip_edge(Graph *graph, int u, int v) {
+    uint64_t u_bit = UINT64_C(1) << u;
+    uint64_t v_bit = UINT64_C(1) << v;
+    graph->rows[u] ^= v_bit;
+    graph->rows[v] ^= u_bit;
+}
+
+static Graph random_graph(int n, Rng *rng) {
+    Graph graph = {.n = n, .rows = {0}};
+    for (int u = 0; u < n; ++u) {
+        for (int v = u + 1; v < n; ++v) {
+            if ((rng_next(rng) & 1) != 0) {
+                flip_edge(&graph, u, v);
+            }
+        }
+    }
+    return graph;
+}
+
+static VertexPair random_vertex_pair(int n, Rng *rng) {
+    int u = (int)(rng_next(rng) % (uint64_t)n);
+    int v = (int)(rng_next(rng) % (uint64_t)(n - 1));
+    if (v >= u) {
+        ++v;
+    }
+    return (VertexPair){.u = u, .v = v};
+}
+
+static uint64_t brute_count_cliques(const Graph *graph, int size, bool complement) {
+    uint64_t count = 0;
+    uint64_t limit = UINT64_C(1) << graph->n;
+
+    for (uint64_t set = 0; set < limit; ++set) {
+        if (__builtin_popcountll(set) != size) {
+            continue;
+        }
+        bool clique = true;
+        uint64_t vertices = set;
+        while (vertices != 0 && clique) {
+            int vertex = __builtin_ctzll(vertices);
+            uint64_t rest = vertices & (vertices - 1);
+            uint64_t others = rest;
+            while (others != 0) {
+                int other = __builtin_ctzll(others);
+                bool edge = ((graph->rows[vertex] >> other) & UINT64_C(1)) != 0;
+                bool adjacent = complement ? !edge : edge;
+                if (!adjacent) {
+                    clique = false;
+                    break;
+                }
+                others &= others - 1;
+            }
+            vertices = rest;
+        }
+        count += clique ? 1 : 0;
+    }
+    return count;
+}
+
+static bool parse_u64(const char *text, uint64_t *value) {
+    const char *first = text;
+    char *end = NULL;
+    while (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' ||
+           *first == '\f' || *first == '\v') {
+        ++first;
+    }
+    if (*first == '-') {
+        fprintf(stderr, "invalid unsigned integer: %s\n", text);
+        return false;
+    }
+    errno = 0;
+    unsigned long long parsed = strtoull(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0') {
+        fprintf(stderr, "invalid unsigned integer: %s\n", text);
+        return false;
+    }
+    *value = (uint64_t)parsed;
+    return true;
+}
+
+
+static char *read_file(const char *path) {
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        fprintf(stderr, "cannot open %s: %s\n", path, strerror(errno));
+        return NULL;
+    }
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        return NULL;
+    }
+    long length = ftell(file);
+    if (length < 0 || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return NULL;
+    }
+    char *contents = malloc((size_t)length + 1);
+    if (contents == NULL) {
+        fclose(file);
+        return NULL;
+    }
+    size_t read = fread(contents, 1, (size_t)length, file);
+    fclose(file);
+    if (read != (size_t)length) {
+        free(contents);
+        return NULL;
+    }
+    contents[length] = '\0';
+    return contents;
+}
+
+static bool load_upper_rows(const char *path, int n, Graph *graph) {
+    char *contents = read_file(path);
+    if (contents == NULL) {
+        return false;
+    }
+    char *cursor = strchr(contents, '[');
+    if (cursor != NULL) {
+        ++cursor;
+    } else {
+        cursor = contents;
+    }
+
+    uint64_t upper[MAX_VERTICES] = {0};
+    int count = 0;
+    while (*cursor != '\0' && *cursor != ']' && count < n) {
+        while (*cursor != '\0' && *cursor != ']' && (*cursor < '0' || *cursor > '9')) {
+            ++cursor;
+        }
+        if (*cursor == '\0' || *cursor == ']') {
+            break;
+        }
+        char *end = NULL;
+        errno = 0;
+        unsigned long long value = strtoull(cursor, &end, 10);
+        if (errno != 0 || end == cursor) {
+            free(contents);
+            return false;
+        }
+        upper[count++] = (uint64_t)value;
+        cursor = end;
+    }
+    free(contents);
+    if (count != n) {
+        fprintf(stderr, "%s contains %d row masks; expected %d\n", path, count, n);
+        return false;
+    }
+
+    *graph = (Graph){.n = n, .rows = {0}};
+    for (int u = 0; u < n; ++u) {
+        for (int v = u + 1; v < n; ++v) {
+            if (((upper[u] >> v) & UINT64_C(1)) != 0) {
+                flip_edge(graph, u, v);
+            }
+        }
+    }
+    return true;
+}
+
+
+static Graph paley_seventeen(void) {
+    Graph graph = {.n = 17, .rows = {0}};
+    bool residue[17] = {false};
+    for (int x = 1; x < 17; ++x) {
+        residue[(x * x) % 17] = true;
+    }
+    for (int u = 0; u < 17; ++u) {
+        for (int v = u + 1; v < 17; ++v) {
+            if (residue[(v - u) % 17]) {
+                flip_edge(&graph, u, v);
+            }
+        }
+    }
+    return graph;
+}
+
+static bool randomized_count_selftest(Rng *rng) {
+    for (int trial = 0; trial < 500; ++trial) {
+        int n = 4 + (int)(rng_next(rng) % 9);
+        Graph graph = random_graph(n, rng);
+        int s = 2 + (int)(rng_next(rng) % (uint64_t)(n < 5 ? n - 1 : 4));
+        int t = 2 + (int)(rng_next(rng) % (uint64_t)(n < 5 ? n - 1 : 4));
+
+        uint64_t graph_fast = count_cliques(&graph, s, false);
+        uint64_t graph_brute = brute_count_cliques(&graph, s, false);
+        uint64_t complement_fast = count_cliques(&graph, t, true);
+        uint64_t complement_brute = brute_count_cliques(&graph, t, true);
+        if (graph_fast != graph_brute || complement_fast != complement_brute) {
+            fprintf(stderr, "selftest count mismatch at trial %d\n", trial);
+            return false;
+        }
+
+        VertexPair pair = random_vertex_pair(n, rng);
+        int64_t graph_delta = edge_delta(&graph, pair.u, pair.v, s, false);
+        int64_t complement_delta = edge_delta(&graph, pair.u, pair.v, t, true);
+        flip_edge(&graph, pair.u, pair.v);
+        uint64_t graph_after = brute_count_cliques(&graph, s, false);
+        uint64_t complement_after = brute_count_cliques(&graph, t, true);
+        if ((int64_t)graph_fast + graph_delta != (int64_t)graph_after ||
+            (int64_t)complement_fast + complement_delta != (int64_t)complement_after) {
+            fprintf(stderr, "selftest delta mismatch at trial %d\n", trial);
+            return false;
+        }
+    }
+    printf("selftest: 500 randomized fast/brute-force count and edge-delta checks passed\n");
+    return true;
+}
+
+static void perturb_graph(Graph *graph, uint64_t flips, Rng *rng) {
+    for (uint64_t i = 0; i < flips; ++i) {
+        VertexPair pair = random_vertex_pair(graph->n, rng);
+        flip_edge(graph, pair.u, pair.v);
+    }
+}
+
+static Graph restart_graph(const Options *options, const Graph *seed_graph, uint64_t restart,
+                           Rng *rng) {
+    if (seed_graph == NULL) {
+        return random_graph(options->n, rng);
+    }
+    Graph graph = *seed_graph;
+    perturb_graph(&graph, options->seed_perturb + restart, rng);
+    return graph;
+}
+
+static Move select_best_move(const Graph *graph, Objective current, const Options *options,
+                             uint64_t tabu_until[MAX_VERTICES][MAX_VERTICES],
+                             uint64_t iteration, uint64_t global_best, Rng *rng) {
+    Move best = {.u = -1, .v = -1, .score = 0.0, .found = false};
+    for (int u = 0; u < options->n; ++u) {
+        for (int v = u + 1; v < options->n; ++v) {
+            int64_t s_delta = edge_delta(graph, u, v, options->s, false);
+            int64_t t_delta = edge_delta(graph, u, v, options->t, true);
+            Objective next = {
+                .graph_cliques = (uint64_t)((int64_t)current.graph_cliques + s_delta),
+                .complement_cliques =
+                    (uint64_t)((int64_t)current.complement_cliques + t_delta)};
+            uint64_t next_weighted = weighted_objective(next, options);
+            if (tabu_until[u][v] > iteration && next_weighted >= global_best) {
+                continue;
+            }
+            double score = (double)next_weighted + options->temperature * rng_unit(rng);
+            if (!best.found || score < best.score ||
+                (score == best.score && (rng_next(rng) & 1) != 0)) {
+                best = (Move){.u = u,
+                              .v = v,
+                              .s_delta = s_delta,
+                              .t_delta = t_delta,
+                              .score = score,
+                              .found = true};
+            }
+        }
+    }
+    return best;
+}
+
+static bool record_best_and_check_found(SearchResult *result, const Graph *graph,
+                                        Objective current, const Options *options,
+                                        uint64_t restart, uint64_t *global_best) {
+    uint64_t current_weighted = weighted_objective(current, options);
+    if (current_weighted < *global_best) {
+        *global_best = current_weighted;
+        result->best_graph = *graph;
+        result->best_objective = current;
+        result->best_iteration = result->iterations;
+        result->best_restart = restart;
+        printf("best=%" PRIu64 " (K%d=%" PRIu64 ", complement K%d=%" PRIu64
+               ") restart=%" PRIu64 " iteration=%" PRIu64 "\n",
+               *global_best, options->s, current.graph_cliques, options->t,
+               current.complement_cliques, restart, result->iterations);
+        fflush(stdout);
+    }
+    result->found = current_weighted == 0;
+    return result->found;
+}
+
+static SearchResult tabu_search(const Options *options, const Graph *seed_graph) {
+    Rng rng = make_rng(options->rng_seed);
+    SearchResult result = {0};
+    result.best_objective = (Objective){UINT64_MAX, UINT64_MAX};
+    uint64_t global_best = UINT64_MAX;
+
+    for (uint64_t restart = 0; restart < options->restarts; ++restart) {
+        Graph graph = restart_graph(options, seed_graph, restart, &rng);
+        Objective current = objective(&graph, options->s, options->t);
+        uint64_t tabu_until[MAX_VERTICES][MAX_VERTICES] = {{0}};
+        if (record_best_and_check_found(&result, &graph, current, options, restart,
+                                        &global_best)) {
+            return result;
+        }
+        for (uint64_t local_iter = 0; local_iter < options->max_iters; ++local_iter) {
+            uint64_t iteration = result.iterations;
+            Move move = select_best_move(&graph, current, options, tabu_until, iteration,
+                                         global_best, &rng);
+            if (!move.found) {
+                break;
+            }
+            flip_edge(&graph, move.u, move.v);
+            current.graph_cliques =
+                (uint64_t)((int64_t)current.graph_cliques + move.s_delta);
+            current.complement_cliques =
+                (uint64_t)((int64_t)current.complement_cliques + move.t_delta);
+            uint64_t jitter = options->tabu_tenure == 0
+                                  ? 0
+                                  : rng_next(&rng) % (options->tabu_tenure / 2 + 1);
+            tabu_until[move.u][move.v] = iteration + options->tabu_tenure + jitter + 1;
+            ++result.iterations;
+            if (record_best_and_check_found(&result, &graph, current, options, restart,
+                                            &global_best)) {
+                return result;
+            }
+        }
+    }
+    return result;
+}
+
+static bool run_selftest(const char *seed_file, uint64_t seed) {
+    if (seed_file == NULL) {
+        fprintf(stderr, "--selftest requires --seed-file with the R(5,5,42) certificate\n");
+        return false;
+    }
+    Rng rng = make_rng(seed);
+    if (!randomized_count_selftest(&rng)) {
+        return false;
+    }
+    Options weighted = {.s_weight = 3, .t_weight = 5};
+    if (weighted_objective((Objective){.graph_cliques = 2, .complement_cliques = 7},
+                           &weighted) != 41) {
+        fprintf(stderr, "selftest asymmetric weighted objective failed\n");
+        return false;
+    }
+    printf("selftest: asymmetric weighted objective passed\n");
+
+    Options search = {.s = 3, .t = 3, .n = 5, .restarts = 20, .max_iters = 200,
+                      .rng_seed = seed, .tabu_tenure = 5, .seed_perturb = 0,
+                      .temperature = 0.15, .s_weight = 1, .t_weight = 1,
+                      .seed_file = NULL};
+    SearchResult search_result = tabu_search(&search, NULL);
+    if (!search_result.found) {
+        fprintf(stderr, "selftest random-start (3,3,5) search failed\n");
+        return false;
+    }
+    printf("selftest: random-start (3,3,5) search found a witness\n");
+
+    Graph paley = paley_seventeen();
+    Objective paley_objective = objective(&paley, 4, 4);
+    if (paley_objective.graph_cliques != 0 || paley_objective.complement_cliques != 0) {
+        fprintf(stderr, "selftest Paley-17 validation failed\n");
+        return false;
+    }
+    printf("selftest: Paley-17 (4,4,17) objective is 0\n");
+
+    Graph r55;
+    if (!load_upper_rows(seed_file, 42, &r55)) {
+        return false;
+    }
+    Objective r55_objective = objective(&r55, 5, 5);
+    if (r55_objective.graph_cliques != 0 || r55_objective.complement_cliques != 0) {
+        fprintf(stderr, "selftest R(5,5,42) validation failed\n");
+        return false;
+    }
+    printf("selftest: supplied (5,5,42) objective is 0\n");
+    printf("selftest: PASS\n");
+    return true;
+}
+
+
+static bool option_value(int argc, char **argv, int *index, const char **value) {
+    if (*index + 1 >= argc) {
+        fprintf(stderr, "missing value after %s\n", argv[*index]);
+        return false;
+    }
+    *value = argv[++*index];
+    return true;
+}
+
+int main(int argc, char **argv) {
+    const char *seed_file = NULL;
+    uint64_t rng_seed = 1;
+    if (argc < 2 || strcmp(argv[1], "--selftest") != 0) {
+        fprintf(stderr,
+                "usage: ramsey-search --selftest --seed-file rows.txt [--rng-seed N]\n");
+        return 2;
+    }
+    for (int i = 2; i < argc; ++i) {
+        const char *value = NULL;
+        if (strcmp(argv[i], "--seed-file") == 0) {
+            if (!option_value(argc, argv, &i, &value)) return 2;
+            seed_file = value;
+        } else if (strcmp(argv[i], "--rng-seed") == 0) {
+            if (!option_value(argc, argv, &i, &value) || !parse_u64(value, &rng_seed)) return 2;
+        } else {
+            fprintf(stderr, "unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    return run_selftest(seed_file, rng_seed) ? 0 : 1;
+}
