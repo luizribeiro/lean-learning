@@ -1,0 +1,19 @@
+# Campaign ledger
+
+One line per search campaign. Working state (checkpoints, journals, logs)
+lives in the gitignored `campaigns/` directory and is disposable; this file
+and the Lean certificates are the durable record. A campaign that finds a
+witness graduates to a kernel-checked theorem in `LeanLearning/Ramsey/`.
+
+Columns: date, target `(s,t,n)`, tool and budget, RNG seeds, outcome
+(best exact independence reached; `WITNESS` links the Lean theorem).
+
+| Date | Target | Budget | Seeds | Outcome |
+| --- | --- | --- | --- | --- |
+| 2026-08-13 | (5,5,42) CPU tabu | 1.5M moves, 5.5 min | 20260813 | best objective 86 |
+| 2026-08-13 | (5,5,43) CPU tabu | 1.5M moves, 6.3 min | 20260813 | best objective 124 |
+| 2026-08-13 | (3,10,40) circulant sweep | all 2^20 sets, 0.78 s | exhaustive | no cyclic witness exists |
+| 2026-08-13 | (3,10,39) circulant sweep | all 2^19 sets, 0.35 s | exhaustive | no cyclic witness exists |
+| 2026-08-13 | (3,8,27) CPU hunt | 30M moves, 148 s | 601-603 | exact α = 8 (deficit 1) |
+| 2026-08-13 | (3,9,35) CPU hunt | 18M moves, 116 s | 611-613 | exact α = 10 (deficit 2) |
+| 2026-08-13 | (3,10,40) GPU farm | 4.3B chain-iters, 211 s | 20260813 | exact α = 11 (deficit 2) |

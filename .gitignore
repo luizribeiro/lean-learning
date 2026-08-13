@@ -4,3 +4,7 @@ result
 /ramsey-search
 /circulant-sweep
 /ramsey-farm
+
+# Ramsey campaign working state (knowledge goes in CAMPAIGNS.md / Lean certificates)
+LeanLearning/Ramsey/campaigns/
+*.chk
