@@ -81,6 +81,36 @@ static inline RAMSEY_MAYBE_UNUSED bool has_clique(const Graph *graph, int size, 
     return find_clique_mask(graph, full_mask(graph->n), size, complement, &witness);
 }
 
+static inline RAMSEY_MAYBE_UNUSED int previous_triangle_ramsey(int t) {
+    static const int values[] = {0, 0, 0, 6, 9, 14, 18, 23, 28, 36};
+    return t >= 1 && t <= 10 ? values[t - 1] : 0;
+}
+
+static inline RAMSEY_MAYBE_UNUSED void degree_window(int t, int n, int *minimum, int *maximum) {
+    int previous = previous_triangle_ramsey(t);
+    *minimum = previous == 0 ? 0 : n - previous;
+    if (*minimum < 0) {
+        *minimum = 0;
+    }
+    *maximum = t - 1 < n - 1 ? t - 1 : n - 1;
+}
+
+static inline RAMSEY_MAYBE_UNUSED int exact_independence_number(const Graph *graph,
+                                                                 int lower_bound) {
+    /* Every nonempty graph has alpha >= 1, so clamping avoids an unnecessary size-1 search. */
+    int independence = lower_bound < 1 && graph->n > 0 ? 1 : lower_bound;
+    if (independence < 0) {
+        independence = 0;
+    }
+    if (independence > graph->n) {
+        independence = graph->n;
+    }
+    while (independence < graph->n && has_clique(graph, independence + 1, true)) {
+        ++independence;
+    }
+    return independence;
+}
+
 static inline RAMSEY_MAYBE_UNUSED void print_upper_rows(const Graph *graph) {
     printf("[");
     for (int u = 0; u < graph->n; ++u) {

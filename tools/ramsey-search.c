@@ -436,20 +436,6 @@ static SearchResult tabu_search(const Options *options, const Graph *seed_graph)
     return result;
 }
 
-static int previous_triangle_ramsey(int t) {
-    static const int values[] = {0, 0, 0, 6, 9, 14, 18, 23, 28, 36};
-    return t >= 1 && t <= 10 ? values[t - 1] : 0;
-}
-
-static void degree_window(int t, int n, int *minimum, int *maximum) {
-    int previous = previous_triangle_ramsey(t);
-    *minimum = previous == 0 ? 0 : n - previous;
-    if (*minimum < 0) {
-        *minimum = 0;
-    }
-    *maximum = t - 1 < n - 1 ? t - 1 : n - 1;
-}
-
 static int graph_degree(const Graph *graph, int vertex) {
     return __builtin_popcountll(graph->rows[vertex]);
 }
@@ -630,18 +616,6 @@ static bool exact_triangle_free_check(const Graph *graph, int t, uint64_t *viola
 static bool exact_triangle_free_witness(const Graph *graph, int t) {
     uint64_t violation = 0;
     return exact_triangle_free_check(graph, t, &violation);
-}
-
-static int exact_independence_number(const Graph *graph, int lower_bound) {
-    int independence = lower_bound;
-    while (independence < graph->n) {
-        uint64_t witness = 0;
-        if (!find_clique_mask(graph, full_mask(graph->n), independence + 1, true, &witness)) {
-            break;
-        }
-        ++independence;
-    }
-    return independence;
 }
 
 static SearchResult triangle_free_search(const Options *options) {
