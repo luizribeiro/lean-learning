@@ -41,6 +41,49 @@ def r39Witness35Bits : List Nat := [510,
  17179869184,
  0]
 
+/-- Geoffrey Exoo’s (3,10,39) Ramsey graph (1989), decoded from
+https://cs.indstate.edu/ge/RAMSEY/r3.10.39 (published there in complement form;
+this is the triangle-free orientation). -/
+def r310Witness39Bits : List Nat := [8665465938,
+ 17330931844,
+ 138782314760,
+ 2686722576,
+ 347926446112,
+ 17718972992,
+ 69831237760,
+ 2223522048,
+ 279323903488,
+ 146298439680,
+ 71408568320,
+ 4336947200,
+ 283551801344,
+ 154754236416,
+ 1344536576,
+ 17450991616,
+ 70334414848,
+ 2189688832,
+ 279257284608,
+ 8725200896,
+ 279258857472,
+ 77447823360,
+ 429773553664,
+ 70346866688,
+ 139619991552,
+ 9193914368,
+ 154753040384,
+ 35701915648,
+ 71403831296,
+ 38654705664,
+ 294205259776,
+ 4294967296,
+ 146028888064,
+ 51539607552,
+ 68719476736,
+ 481036337152,
+ 0,
+ 0,
+ 0]
+
 set_option maxRecDepth 100000 in
 set_option maxHeartbeats 4000000 in
 -- the `rfl` walks the checker's full independent-set search tree, which for
@@ -49,6 +92,17 @@ set_option maxHeartbeats 4000000 in
 `R(3,9) = 36` (Grinstead–Roberts 1982). -/
 theorem r39Witness35Bits_isRamseyWitness :
     IsRamseyWitness 3 9 (ofBits 35 r39Witness35Bits) :=
+  ramseyCheck_sound (by rfl)
+
+set_option maxRecDepth 100000 in
+set_option maxHeartbeats 4000000 in
+-- the `rfl` walks the checker's full independent-set search tree, which for
+-- triangle-free graphs is far larger than the default elaboration budget
+/-- This graph certifies `R(3,10) > 39`, i.e. `R(3,10) ≥ 40` — the best known
+lower bound, standing since 1989. As of 2026, `R(3,10)` is 40 or 41
+(Angeltveit 2024: `R(3,10) ≤ 41`). -/
+theorem r310Witness39Bits_isRamseyWitness :
+    IsRamseyWitness 3 10 (ofBits 39 r310Witness39Bits) :=
   ramseyCheck_sound (by rfl)
 
 end LeanLearning.Ramsey
