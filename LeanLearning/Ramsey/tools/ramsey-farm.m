@@ -102,6 +102,20 @@ static const PolicyField POLICY_FIELD_TABLE[] = {
 _Static_assert(sizeof(POLICY_FIELD_TABLE) / sizeof(POLICY_FIELD_TABLE[0]) ==
                POLICY_FIELD_COUNT, "Policy descriptor table must cover every field");
 
+static int64_t policy_field_value(const Policy *policy, const PolicyField *field);
+
+static bool print_policy_schema(FILE *stream) {
+    const Policy defaults = DEFAULT_POLICY;
+    for (size_t i = 0; i < POLICY_FIELD_COUNT; ++i) {
+        const PolicyField *field = &POLICY_FIELD_TABLE[i];
+        if (fprintf(stream, "%s %" PRId64 " %" PRId64 " %" PRId64 "\n", field->name,
+                    policy_field_value(&defaults, field), field->minimum, field->maximum) < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 typedef struct {
     uint32_t n;
     uint32_t t;
@@ -1164,6 +1178,37 @@ static bool write_selftest_text(const char *path, const char *contents) {
     return ok;
 }
 
+static bool policy_schema_selftest(void) {
+    FILE *file = tmpfile();
+    if (file == NULL || !print_policy_schema(file) || fflush(file) != 0 ||
+        fseek(file, 0, SEEK_SET) != 0) {
+        if (file != NULL) (void)fclose(file);
+        return false;
+    }
+    const Policy defaults = DEFAULT_POLICY;
+    bool ok = true;
+    for (size_t i = 0; i < POLICY_FIELD_COUNT; ++i) {
+        char name[128];
+        int64_t default_value;
+        int64_t minimum;
+        int64_t maximum;
+        const PolicyField *field = &POLICY_FIELD_TABLE[i];
+        if (fscanf(file, "%127s %" SCNd64 " %" SCNd64 " %" SCNd64, name, &default_value,
+                   &minimum, &maximum) != 4 || strcmp(name, field->name) != 0 ||
+            default_value != policy_field_value(&defaults, field) || minimum != field->minimum ||
+            maximum != field->maximum) {
+            ok = false;
+            break;
+        }
+    }
+    char extra;
+    if (ok && fscanf(file, " %c", &extra) != EOF) ok = false;
+    if (fclose(file) != 0) ok = false;
+    if (!ok) return false;
+    printf("selftest: policy schema parses and covers every policy field\n");
+    return true;
+}
+
 static bool policy_parsing_selftest(void) {
     char valid_path[64];
     char unknown_path[64];
@@ -1448,6 +1493,10 @@ static bool run_selftest(const MetalFarm *farm, uint64_t seed) {
     if (!trust_boundary_selftest()) {
         return false;
     }
+    if (!policy_schema_selftest()) {
+        fprintf(stderr, "selftest: policy schema check FAILED\n");
+        return false;
+    }
     if (!policy_parsing_selftest()) {
         fprintf(stderr, "selftest: policy parsing checks FAILED\n");
         return false;
@@ -1607,6 +1656,7 @@ static void usage(FILE *stream) {
             "       (--resume writes back to FILE unless --checkpoint overrides it)\n"
             "       ramsey-farm t n --trial --chains N --iters-per-round K "
             "--max-rounds R --rng-seed S [--policy FILE] [--policy-KEY VALUE]\n"
+            "       ramsey-farm --policy-schema\n"
             "       ramsey-farm --selftest [--rng-seed S]\n"
             "       ramsey-farm --bench [--chains N] [--iters-per-round K] "
             "[--max-rounds R] [--rng-seed S] [--policy FILE] [--policy-KEY VALUE]\n"
@@ -1764,6 +1814,9 @@ int main(int argc, char **argv) {
         if (argc < 2) {
             usage(stderr);
             return 2;
+        }
+        if (argc == 2 && strcmp(argv[1], "--policy-schema") == 0) {
+            return print_policy_schema(stdout) ? 0 : 1;
         }
         bool selftest = strcmp(argv[1], "--selftest") == 0;
         bool benchmark = strcmp(argv[1], "--bench") == 0;
