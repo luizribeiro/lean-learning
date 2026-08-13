@@ -9,6 +9,7 @@ Build from the repository root:
 ```sh
 cc -std=c11 -O2 -Wall -Wextra -Werror -o ramsey-search tools/ramsey-search.c
 cc -std=c11 -O2 -Wall -Wextra -Werror -o circulant-sweep tools/circulant-sweep.c
+clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation -o ramsey-farm tools/ramsey-farm.m
 ```
 
 Run the randomized counter checks and known-certificate checks:
@@ -46,6 +47,51 @@ the main targets are:
 | `(3,9,35)` | `[7,8]` |
 | `(3,10,39)` | `[3,9]` |
 | `(3,10,40)` | `[4,9]` |
+
+## Metal triangle-free chain farm
+
+On Apple Silicon, `ramsey-farm.m` moves the triangle-free hunt's inner loop to Metal. The MSL
+source is embedded in the Objective-C file and compiled at runtime, so no Xcode project or
+separate `.metal` build is needed. Each GPU thread owns an independent graph, xorshift stream,
+and 16-entry recent-flip ring; additions with a common neighbor are forbidden, preserving
+triangle-freeness as a hard invariant. The host dispatches a bounded number of iterations,
+restarts stagnant chains with fresh derived seeds, and reads the shared chain states back.
+
+Build and run it from the repository root:
+
+```sh
+clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation -o ramsey-farm tools/ramsey-farm.m
+./ramsey-farm --selftest
+./ramsey-farm 10 40 --chains 32768 --iters-per-round 2048 --max-rounds 64 --rng-seed 20260813
+```
+
+The positional arguments are `t n`; this tool fixes `s = 3`. Optional controls are `--chains`,
+`--iters-per-round`, `--max-rounds`, and `--rng-seed`. `--bench` compares GPU chain-iterations
+at `(3,10,40)` with an actual single-thread run of the milestone 5a hunt. Build `ramsey-search`
+first, or set `RAMSEY_SEARCH_CPU` to its path:
+
+```sh
+./ramsey-farm --bench --chains 8192 --iters-per-round 512 --max-rounds 4
+```
+
+On an Apple M3 Ultra, that protocol measured 14,124,257 GPU chain-iterations/second and 144,046
+single-thread CPU iterations/second, a 98.053x rate ratio. The CPU measurement uses 64 restarts,
+at most 200,000 iterations per restart, seed 1, tabu tenure 13, and temperature 0.7. The reported
+iterations are search-engine iterations rather than identical instruction mixes: the GPU uses
+eight greedy samples and a small recent-flip ring, while the CPU 5a implementation uses 24
+samples with augmentation and its full tabu bookkeeping.
+These are point-in-time measurements and are expected to drift as the search heuristics evolve.
+
+A bounded frontier demonstration with 32,768 chains, 2,048 iterations per round, and 64 rounds
+completed 4,294,967,296 chain-iterations in 211.475 seconds. It checked 1,158,892 GPU claims on
+the CPU, found no `(3,10,40)` witness, and reached best exact independence number 11: an honest
+deficit of two from the required `alpha <= 9`.
+
+GPU output is always untrusted. A low greedy sample is only a search hint; before a candidate is
+reported, the host reconstructs its graph and uses the exact routines in `ramsey_common.h` to
+check representation symmetry, triangle-freeness, and absence of an independent `t`-set. Only
+then are `ofBits` rows printed. Those rows are still only an input to the final trust boundary:
+paste them into a Lean certificate and let `ramseyCheck_sound` kernel-check the result.
 
 Sweep every circulant connection set for a fixed target:
 
