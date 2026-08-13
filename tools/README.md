@@ -8,6 +8,7 @@ Build from the repository root:
 
 ```sh
 cc -std=c11 -O2 -Wall -Wextra -Werror -o ramsey-search tools/ramsey-search.c
+cc -std=c11 -O2 -Wall -Wextra -Werror -o circulant-sweep tools/circulant-sweep.c
 ```
 
 Run the randomized counter checks and known-certificate checks:
@@ -45,6 +46,18 @@ the main targets are:
 | `(3,9,35)` | `[7,8]` |
 | `(3,10,39)` | `[3,9]` |
 | `(3,10,40)` | `[4,9]` |
+
+Sweep every circulant connection set for a fixed target:
+
+```sh
+./circulant-sweep --selftest
+./circulant-sweep 40 10
+./circulant-sweep 39 10
+```
+
+The sweep filters triangle-containing circulants first and then uses an exact bitset search with
+early cutoff at an independent `t`-set. The current implementation covers one-block circulants;
+the optional two-block circulant extension is not included.
 
 `--tabu-tenure`, `--temperature`, `--s-weight`, and `--t-weight` tune the search. `--rng-seed 0`
 substitutes a fixed nonzero constant because the generator cannot use a zero state. A seed file may
