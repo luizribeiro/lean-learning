@@ -9,6 +9,7 @@ Build from the repository root:
 ```sh
 cc -std=c11 -O2 -Wall -Wextra -Werror -o ramsey-search LeanLearning/Ramsey/tools/ramsey-search.c
 cc -std=c11 -O2 -Wall -Wextra -Werror -o circulant-sweep LeanLearning/Ramsey/tools/circulant-sweep.c
+cc -std=c11 -O2 -Wall -Wextra -Werror -o multicolor-search LeanLearning/Ramsey/tools/multicolor-search.c
 clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation -o ramsey-farm LeanLearning/Ramsey/tools/ramsey-farm.m
 ```
 
@@ -243,3 +244,35 @@ ramseyCheck_sound (by rfl)
 ```
 
 Lean then kernel-checks the certificate independently of this search program.
+
+## Multicolor witness search
+
+`multicolor-search.c` searches proper edge-colorings of `K_n` with two to four colors. Its
+objective is the total number of forbidden cliques: for thresholds `[t1,...,tk]`, it sums the
+number of `K_ti` subgraphs in color plane `i`. A recoloring updates that count from the two
+endpoint common neighborhoods, while every reported zero is independently checked with full
+exact clique counts and an edge-coverage check.
+
+Run its differential and search checks, then start a hunt from random colorings:
+
+```sh
+./multicolor-search --selftest
+./multicolor-search 3,3,3 16 --restarts 100 --max-iters 100000 --rng-seed 1
+./multicolor-search 3,3,5 44 --restarts 100 --max-iters 100000 \
+  --tabu-tenure 13 --temperature 0.7
+```
+
+The positional arguments are the comma-separated thresholds and `n`. Optional controls are
+`--restarts`, `--max-iters` per restart, `--rng-seed`, `--tabu-tenure`, and `--temperature`.
+The tool supports `n <= 64`, thresholds at least 3, and two, three, or four colors.
+
+On success, the program emits all color planes as an upper-triangular `List (List Nat)`. Paste
+that value into a Lean definition and certify it with
+`multicolorCheck_sound (by rfl)` from `Multicolor.lean`. The C exact gate protects the search
+handoff, but the Lean kernel check remains the trust boundary.
+
+The `[3,3,5]` targets are a research frontier, not a routine regression test. In particular, a
+45-vertex witness would improve the record, and the September 2025 paper
+“[New bounds for some small multicolor Ramsey numbers](https://arxiv.org/abs/2509.03784)”
+attempted `R(3,3,5)` and reports only tying the best known lower bounds. A bounded run's nonzero
+best objective is an honest search baseline, not evidence of nonexistence.
