@@ -28,3 +28,4 @@ Columns: date, target `(s,t,n)`, tool and budget, RNG seeds, outcome
 | 2026-08-14 | [3,3,3] n=16 GPU multicolor | 0.5 s | codex demo | extremal witness found, CPU-confirmed |
 | 2026-08-14 | [3,3,5] n=44 GPU multicolor baseline | ~9M chain-iters, 125 s | codex demo | best objective 45 (CPU tool baseline: 42) — multicolor kernel only ~10x single-thread CPU; optimization needed before campaigns |
 | 2026-08-14 | [3,3,5] n=45 GPU multicolor baseline | ~9M chain-iters, 135 s | codex demo | best objective 53 (CPU tool baseline: 46) |
+| 2026-08-14 | (3,9,35) GPU farm, evolved policy | 667B chain-iters, 39744 rounds (3x default-run parity) | 20260814 | NULL RESULT: exact α = 10 plateau identical to default policy — the (3,7,22)-evolved policy does not transfer to n=35; combined 889B iters across both policies never reached α = 9 |
