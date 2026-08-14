@@ -21,13 +21,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#if __has_include("ramsey_common.h")
 #include "ramsey_common.h"
+#else
+#include "/Users/luiz/lean-learning/LeanLearning/Ramsey/tools/ramsey_common.h"
+#endif
 
 enum {
+    MAX_COLORS = 4,
     RECENT_FLIPS = 16,
     FINALISTS_PER_ROUND = 4,
     CHECKPOINT_VERSION = 2,
     CHAIN_STATE_SIZE = 1632,
+    COLOR_CHAIN_STATE_SIZE = 6248,
     /* 130 follows the conventional 128 + SIGINT exit-status encoding. */
     INTERRUPTED_EXIT = 130
 };
@@ -51,6 +57,21 @@ typedef struct {
     uint32_t cursor;
     uint32_t claim_serial;
 } ChainState;
+
+typedef struct {
+    uint64_t rows[MAX_COLORS][MAX_VERTICES];
+    uint64_t best_rows[MAX_COLORS][MAX_VERTICES];
+    uint64_t claim_rows[MAX_COLORS][MAX_VERTICES];
+    uint64_t rng;
+    uint32_t best;
+    uint32_t claim;
+    uint32_t stagnation;
+    uint32_t initialized;
+    uint32_t recent[RECENT_FLIPS];
+    uint32_t cursor;
+    uint32_t claim_serial;
+    uint64_t objective;
+} ColorChainState;
 
 typedef struct {
     int32_t add_bias;
@@ -127,13 +148,27 @@ typedef struct {
     uint32_t padding;
     uint64_t seed;
     Policy policy;
+    uint32_t mode;
+    uint32_t color_count;
+    uint32_t thresholds[MAX_COLORS];
 } KernelParams;
 
 _Static_assert(sizeof(ChainState) == CHAIN_STATE_SIZE, "ChainState layout must match Metal");
+_Static_assert(sizeof(ColorChainState) == COLOR_CHAIN_STATE_SIZE,
+               "ColorChainState layout must match Metal");
 _Static_assert(offsetof(ChainState, rng) == 1536, "ChainState layout must match Metal");
+_Static_assert(offsetof(ColorChainState, rng) == 6144,
+               "ColorChainState layout must match Metal");
 _Static_assert(sizeof(Policy) == 28, "Policy layout must match Metal");
 _Static_assert(offsetof(KernelParams, policy) == 40, "KernelParams layout must match Metal");
-_Static_assert(sizeof(KernelParams) == 72, "KernelParams layout must match Metal");
+_Static_assert(sizeof(KernelParams) == 96, "KernelParams layout must match Metal");
+
+typedef struct {
+    int n;
+    int k;
+    int thresholds[MAX_COLORS];
+    Graph planes[MAX_COLORS];
+} FarmColoring;
 
 typedef struct {
     int t;
@@ -238,7 +273,7 @@ static const char *const KERNEL_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "constant uint RECENT_FLIPS = 16;\n"
-    "// Keep this layout synchronized with host ChainState, RECENT_FLIPS, and its 1632 assert.\n"
+    "// Keep this layout synchronized with host ChainState and its size assert.\n"
     "struct ChainState {\n"
     "  ulong rows[64];\n"
     "  ulong best_rows[64];\n"
@@ -252,6 +287,12 @@ static const char *const KERNEL_SOURCE =
     "  uint cursor;\n"
     "  uint claim_serial;\n"
     "};\n"
+    "// The three plane blocks put rng at byte offset 6144 on host and device.\n"
+    "struct ColorChainState {\n"
+    "  ulong rows[4][64]; ulong best_rows[4][64]; ulong claim_rows[4][64];\n"
+    "  ulong rng; uint best; uint claim; uint stagnation; uint initialized;\n"
+    "  uint recent[16]; uint cursor; uint claim_serial; ulong objective;\n"
+    "};\n"
     "// Keep this layout synchronized with host Policy and its 28-byte assert.\n"
     "struct Policy {\n"
     "  int add_bias; int remove_bias; uint random_skip; uint greedy_samples;\n"
@@ -263,10 +304,13 @@ static const char *const KERNEL_SOURCE =
     "  uint minimum_degree; uint maximum_degree; uint round; uint padding;\n"
     "  ulong seed;\n"
     "  Policy policy;\n"
+    "  uint mode; uint color_count; uint thresholds[4];\n"
     "};\n"
     "static_assert(sizeof(ChainState) == 1632);\n"
+    "static_assert(sizeof(ColorChainState) == 6248);\n"
+    "static_assert(__builtin_offsetof(ColorChainState, rng) == 6144);\n"
     "static_assert(sizeof(Policy) == 28);\n"
-    "static_assert(sizeof(KernelParams) == 72);\n"
+    "static_assert(sizeof(KernelParams) == 96);\n"
     "ulong mix64(ulong x) {\n"
     "  x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ul;\n"
     "  x ^= x >> 27; x *= 0x94d049bb133111ebul;\n"
@@ -412,6 +456,111 @@ static const char *const KERNEL_SOURCE =
     "  for (uint i = 0; i < 16; ++i) state.recent[i] = recent[i];\n"
     "  state.rng = rng; state.best = best; state.stagnation = stagnation;\n"
     "  state.cursor = cursor; state.initialized = 1;\n"
+    "}\n"
+    "ulong color_edge_cliques(thread ulong rows[4][64], uint color, uint threshold,\n"
+    "                         uint u, uint v) {\n"
+    "  ulong common = rows[color][u] & rows[color][v];\n"
+    "  if (threshold == 3) return popcount(common);\n"
+    "  ulong count = 0; ulong left = common;\n"
+    "  while (left != 0) {\n"
+    "    uint a = ctz(left); left &= left - 1;\n"
+    "    if (threshold == 4) { count += popcount(rows[color][a] & left); continue; }\n"
+    "    ulong middle = rows[color][a] & left;\n"
+    "    while (middle != 0) {\n"
+    "      uint b = ctz(middle); middle &= middle - 1;\n"
+    "      count += popcount(middle & rows[color][b]);\n"
+    "    }\n"
+    "  }\n"
+    "  return count;\n"
+    "}\n"
+    "void color_set_edge(thread ulong rows[4][64], uint old_color, uint new_color,\n"
+    "                    uint u, uint v) {\n"
+    "  ulong ub = 1ul << u; ulong vb = 1ul << v;\n"
+    "  rows[old_color][u] &= ~vb; rows[old_color][v] &= ~ub;\n"
+    "  rows[new_color][u] |= vb; rows[new_color][v] |= ub;\n"
+    "}\n"
+    "kernel void hunt_colors(device ColorChainState *states [[buffer(0)]],\n"
+    "                        constant KernelParams &params [[buffer(1)]],\n"
+    "                        uint tid [[thread_position_in_grid]]) {\n"
+    "  if (tid >= params.chain_count) return;\n"
+    "  device ColorChainState &state = states[tid];\n"
+    "  ulong rows[4][64]; uint recent[16];\n"
+    "  ulong rng = state.rng; uint cursor = state.cursor; uint best = state.best;\n"
+    "  uint stagnation = state.stagnation; ulong objective = state.objective;\n"
+    "  if (state.initialized == 0) {\n"
+    "    rng = mix64(params.seed ^ (ulong(tid) + 1ul) * 0x9e3779b97f4a7c15ul\n"
+    "                ^ (ulong(params.round) + 1ul) * 0xd1b54a32d192ed03ul);\n"
+    "    if (rng == 0) rng = 0x9e3779b97f4a7c15ul;\n"
+    "    for (uint c = 0; c < 4; ++c) for (uint i = 0; i < 64; ++i) rows[c][i] = 0;\n"
+    "    for (uint i = 0; i < 16; ++i) recent[i] = 0;\n"
+    "    cursor = 0; best = 0xffffffffu; stagnation = 0; objective = 0;\n"
+    "    for (uint u = 0; u < params.n; ++u) for (uint v = u + 1; v < params.n; ++v) {\n"
+    "      uint color = random_below(rng, params.color_count); ulong ub = 1ul << u;\n"
+    "      ulong vb = 1ul << v; rows[color][u] |= vb; rows[color][v] |= ub;\n"
+    "      objective += color_edge_cliques(rows, color, params.thresholds[color], u, v);\n"
+    "    }\n"
+    "  } else {\n"
+    "    for (uint c = 0; c < 4; ++c) for (uint i = 0; i < 64; ++i)\n"
+    "      rows[c][i] = state.rows[c][i];\n"
+    "    for (uint i = 0; i < 16; ++i) recent[i] = state.recent[i];\n"
+    "  }\n"
+    "  for (uint iteration = 0; iteration < params.iterations; ++iteration) {\n"
+    "    if (objective < ulong(best)) {\n"
+    "      best = uint(objective); stagnation = 0;\n"
+    "      for (uint c = 0; c < 4; ++c) for (uint i = 0; i < 64; ++i)\n"
+    "        state.best_rows[c][i] = rows[c][i];\n"
+    "    } else { ++stagnation; }\n"
+    "    if (objective == 0) {\n"
+    "      state.claim = 0; ++state.claim_serial;\n"
+    "      for (uint c = 0; c < 4; ++c) for (uint i = 0; i < 64; ++i)\n"
+    "        state.claim_rows[c][i] = rows[c][i];\n"
+    "      continue;\n"
+    "    }\n"
+    "    ulong best_score = ~0ul; uint move_u = 0, move_v = 0, move_old = 0, move_new = 0;\n"
+    "    bool found = false;\n"
+    "    for (uint u = 0; u < params.n; ++u) for (uint v = u + 1; v < params.n; ++v) {\n"
+    "      uint old_color = 0;\n"
+    "      while (old_color + 1 < params.color_count &&\n"
+    "             ((rows[old_color][u] >> v) & 1ul) == 0) ++old_color;\n"
+    "      ulong removed = color_edge_cliques(rows, old_color, params.thresholds[old_color], u, v);\n"
+    "      for (uint new_color = 0; new_color < params.color_count; ++new_color) {\n"
+    "        if (new_color == old_color) continue;\n"
+    "        uint code = (u * 64 + v) * 4 + new_color + 1;\n"
+    "        ulong added = color_edge_cliques(rows, new_color, params.thresholds[new_color], u, v);\n"
+    "        ulong next_objective = objective - removed + added;\n"
+    "        if (is_recent(recent, code, params.policy.tabu_tenure) && next_objective >= ulong(best))\n"
+    "          continue;\n"
+    "        ulong score = next_objective * 32ul + (next_rng(rng) & 31ul);\n"
+    "        if (!found || score < best_score) {\n"
+    "          found = true; best_score = score; move_u = u; move_v = v;\n"
+    "          move_old = old_color; move_new = new_color;\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "    if (found) {\n"
+    "      ulong removed = color_edge_cliques(rows, move_old, params.thresholds[move_old], move_u, move_v);\n"
+    "      ulong added = color_edge_cliques(rows, move_new, params.thresholds[move_new], move_u, move_v);\n"
+    "      color_set_edge(rows, move_old, move_new, move_u, move_v);\n"
+    "      objective = objective - removed + added;\n"
+    "      recent[cursor % params.policy.tabu_tenure] =\n"
+    "        (move_u * 64 + move_v) * 4 + move_old + 1; ++cursor;\n"
+    "    } else { for (uint i = 0; i < 16; ++i) recent[i] = 0; }\n"
+    "    if (objective < ulong(best)) {\n"
+    "      best = uint(objective); stagnation = 0;\n"
+    "      for (uint c = 0; c < 4; ++c) for (uint i = 0; i < 64; ++i)\n"
+    "        state.best_rows[c][i] = rows[c][i];\n"
+    "    }\n"
+    "    if (objective == 0) {\n"
+    "      state.claim = 0; ++state.claim_serial;\n"
+    "      for (uint c = 0; c < 4; ++c) for (uint i = 0; i < 64; ++i)\n"
+    "        state.claim_rows[c][i] = rows[c][i];\n"
+    "    }\n"
+    "  }\n"
+    "  for (uint c = 0; c < 4; ++c) for (uint i = 0; i < 64; ++i)\n"
+    "    state.rows[c][i] = rows[c][i];\n"
+    "  for (uint i = 0; i < 16; ++i) state.recent[i] = recent[i];\n"
+    "  state.rng = rng; state.best = best; state.stagnation = stagnation;\n"
+    "  state.cursor = cursor; state.initialized = 1; state.objective = objective;\n"
     "}\n";
 
 static Graph graph_from_rows(const uint64_t rows[MAX_VERTICES], int n) {
@@ -448,6 +597,94 @@ static uint64_t graph_hash(const Graph *graph) {
         hash *= UINT64_C(1099511628211);
     }
     return hash;
+}
+
+static FarmColoring coloring_from_rows(
+    const uint64_t rows[MAX_COLORS][MAX_VERTICES], int n, int k,
+    const int thresholds[MAX_COLORS]) {
+    FarmColoring coloring = {.n = n, .k = k};
+    memcpy(coloring.thresholds, thresholds, sizeof(coloring.thresholds));
+    for (int color = 0; color < MAX_COLORS; ++color) {
+        coloring.planes[color] = graph_from_rows(rows[color], n);
+    }
+    return coloring;
+}
+
+static bool coloring_partition_valid(const FarmColoring *coloring) {
+    uint64_t mask = full_mask(coloring->n);
+    for (int color = 0; color < MAX_COLORS; ++color) {
+        const Graph *plane = &coloring->planes[color];
+        for (int u = coloring->n; u < MAX_VERTICES; ++u) {
+            if (plane->rows[u] != 0) return false;
+        }
+        for (int u = 0; u < coloring->n; ++u) {
+            if ((plane->rows[u] & ~mask) != 0 ||
+                ((plane->rows[u] >> u) & UINT64_C(1)) != 0) return false;
+            if (color >= coloring->k && plane->rows[u] != 0) return false;
+            for (int v = u + 1; v < coloring->n; ++v) {
+                if (((plane->rows[u] >> v) & UINT64_C(1)) !=
+                    ((plane->rows[v] >> u) & UINT64_C(1))) return false;
+            }
+        }
+    }
+    for (int u = 0; u < coloring->n; ++u) {
+        uint64_t expected = mask & ~(UINT64_C(1) << u);
+        uint64_t covered = 0;
+        for (int color = 0; color < coloring->k; ++color) {
+            if ((covered & coloring->planes[color].rows[u]) != 0) return false;
+            covered |= coloring->planes[color].rows[u];
+        }
+        if (covered != expected) return false;
+    }
+    return true;
+}
+
+static uint64_t coloring_objective(const FarmColoring *coloring) {
+    uint64_t objective = 0;
+    for (int color = 0; color < coloring->k; ++color) {
+        objective += count_cliques(&coloring->planes[color],
+                                   coloring->thresholds[color], false);
+    }
+    return objective;
+}
+
+static uint64_t bounded_edge_cliques(const Graph *plane, int threshold, int u, int v) {
+    uint64_t common = plane->rows[u] & plane->rows[v];
+    if (threshold == 3) return (uint64_t)__builtin_popcountll(common);
+    uint64_t count = 0;
+    uint64_t left = common;
+    while (left != 0) {
+        int a = __builtin_ctzll(left);
+        left &= left - 1;
+        if (threshold == 4) {
+            count += (uint64_t)__builtin_popcountll(plane->rows[a] & left);
+            continue;
+        }
+        uint64_t middle = plane->rows[a] & left;
+        while (middle != 0) {
+            int b = __builtin_ctzll(middle);
+            middle &= middle - 1;
+            count += (uint64_t)__builtin_popcountll(middle & plane->rows[b]);
+        }
+    }
+    return count;
+}
+
+static bool coloring_exact_gate(const FarmColoring *coloring) {
+    return coloring_partition_valid(coloring) && coloring_objective(coloring) == 0;
+}
+
+static void print_coloring(FILE *stream, const FarmColoring *coloring) {
+    fprintf(stream, "[\n");
+    for (int color = 0; color < coloring->k; ++color) {
+        fprintf(stream, "  [");
+        for (int u = 0; u < coloring->n; ++u) {
+            fprintf(stream, "%" PRIu64 "%s", upper_row(&coloring->planes[color], u),
+                    u + 1 == coloring->n ? "]" : ", ");
+        }
+        fprintf(stream, "%s\n", color + 1 == coloring->k ? "" : ",");
+    }
+    fprintf(stream, "]\n");
 }
 
 static int64_t policy_field_value(const Policy *policy, const PolicyField *field) {
@@ -1489,6 +1726,71 @@ static bool journal_selftest(const MetalFarm *farm, uint64_t seed) {
     return true;
 }
 
+static bool multicolor_gate_selftest(void) {
+    const int thresholds[MAX_COLORS] = {3, 3};
+    uint64_t rows[MAX_COLORS][MAX_VERTICES] = {{0}};
+    rows[0][0] = UINT64_C(1) << 1;
+    rows[0][1] = UINT64_C(1);
+    FarmColoring valid = coloring_from_rows(rows, 2, 2, thresholds);
+    if (!coloring_exact_gate(&valid)) return false;
+    FILE *sink = tmpfile();
+    if (sink == NULL) return false;
+    print_coloring(sink, &valid);
+    if (fclose(sink) != 0) return false;
+    FarmColoring duplicate = valid;
+    duplicate.planes[1].rows[0] = UINT64_C(1) << 1;
+    duplicate.planes[1].rows[1] = UINT64_C(1);
+    FarmColoring uncovered = valid;
+    uncovered.planes[0].rows[0] = 0;
+    uncovered.planes[0].rows[1] = 0;
+    FarmColoring high_bit = valid;
+    high_bit.planes[0].rows[0] |= UINT64_C(1) << 2;
+    FarmColoring high_row = valid;
+    high_row.planes[0].rows[2] = 1;
+    FarmColoring asymmetric = valid;
+    asymmetric.planes[0].rows[1] = 0;
+    FarmColoring self_loop = valid;
+    self_loop.planes[0].rows[0] |= UINT64_C(1);
+    FarmColoring unused_color = valid;
+    unused_color.planes[2].rows[0] = UINT64_C(1) << 1;
+    unused_color.planes[2].rows[1] = UINT64_C(1);
+    if (coloring_exact_gate(&duplicate) || coloring_exact_gate(&uncovered) ||
+        coloring_exact_gate(&high_bit) || coloring_exact_gate(&high_row) ||
+        coloring_exact_gate(&asymmetric) || coloring_exact_gate(&self_loop) ||
+        coloring_exact_gate(&unused_color)) return false;
+    printf("selftest: multicolor CPU gate rejected duplicate, uncovered, out-of-range, "
+           "asymmetric, self-loop, and unused-plane corruption\n");
+    return true;
+}
+
+static bool multicolor_delta_selftest(void) {
+    Rng rng = make_rng(UINT64_C(0xa4093822299f31d0));
+    for (int trial = 0; trial < 4000; ++trial) {
+        Graph plane = {.n = 3 + (int)rng_bounded(&rng, 16), .rows = {0}};
+        for (int u = 0; u < plane.n; ++u) {
+            for (int v = u + 1; v < plane.n; ++v) {
+                if (rng_bounded(&rng, 2) == 0) continue;
+                plane.rows[u] |= UINT64_C(1) << v;
+                plane.rows[v] |= UINT64_C(1) << u;
+            }
+        }
+        int u = (int)rng_bounded(&rng, (uint64_t)plane.n);
+        int v = (int)rng_bounded(&rng, (uint64_t)(plane.n - 1));
+        if (v >= u) ++v;
+        int threshold = 3 + (int)rng_bounded(&rng, 3);
+        uint64_t common = plane.rows[u] & plane.rows[v];
+        uint64_t expected =
+            count_cliques_mask(&plane, common, threshold - 2, false);
+        if (bounded_edge_cliques(&plane, threshold, u, v) != expected) {
+            fprintf(stderr, "selftest: bounded multicolor delta mismatch at trial %d\n",
+                    trial);
+            return false;
+        }
+    }
+    printf("selftest: 4000 bounded t=3..5 edge-delta counts matched ramsey_common.h\n");
+    return true;
+}
+
 static bool run_selftest(const MetalFarm *farm, uint64_t seed) {
     if (!trust_boundary_selftest()) {
         return false;
@@ -1541,6 +1843,7 @@ static bool run_selftest(const MetalFarm *farm, uint64_t seed) {
         return false;
     }
     printf("selftest: distinct seeds produced distinct GPU RNG streams\n");
+    if (!multicolor_gate_selftest() || !multicolor_delta_selftest()) return false;
     if (!restart_path_selftest(farm, seed + 2)) {
         return false;
     }
