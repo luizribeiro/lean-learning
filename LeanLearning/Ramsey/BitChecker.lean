@@ -138,7 +138,8 @@ private theorem hasClique_eq_true_of_isNClique {n k : Nat} {rows : List Nat}
         apply hadj.2
         exact ⟨hne, by simpa [Nat.min_eq_left hxy.le, Nat.max_eq_right hxy.le] using hbit⟩
 
-private theorem cliqueFree_of_hasClique_eq_false {n k : Nat} {rows : List Nat}
+/-- If the search finds no clique, the encoded graph (or its complement) is clique-free. -/
+theorem cliqueFree_of_hasClique_eq_false {n k : Nat} {rows : List Nat}
     {complement : Bool} (h : hasClique n rows complement k = false) :
     (if complement then (ofBits n rows)ᶜ else ofBits n rows).CliqueFree k := by
   intro vertices hclique
