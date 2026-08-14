@@ -13,7 +13,7 @@ import textwrap
 import time
 
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 RNG_MASK = (1 << 64) - 1
 DEFAULT_DRIVER_SEED = 0x6A09E667F3BCC909
 FAILED_FITNESS = (1 << 63) - 1
@@ -129,9 +129,14 @@ def crossover(left, right, schema, rng):
 def fitness(trials):
     if not trials:
         raise ValueError("fitness requires at least one trial")
-    return max(trial["best_exact"] for trial in trials), sum(
-        trial["first_round_at_best"] for trial in trials
-    ) / len(trials)
+    # The mean best_exact middle term grades partial success: on targets where
+    # only some seeds reach a witness, worst-case alone is flat and gives
+    # selection nothing to climb.
+    return (
+        max(trial["best_exact"] for trial in trials),
+        sum(trial["best_exact"] for trial in trials) / len(trials),
+        sum(trial["first_round_at_best"] for trial in trials) / len(trials),
+    )
 
 
 def policy_key(policy, schema):
@@ -356,12 +361,13 @@ def update_best(state, schema):
 
 
 def print_summary(state, generation_best, config):
-    worst, first_mean = fitness(generation_best["trials"])
-    run_worst, run_first_mean = state["best"]["fitness"]
+    worst, exact_mean, first_mean = fitness(generation_best["trials"])
+    run_worst, run_exact_mean, run_first_mean = state["best"]["fitness"]
     print(
         f'GENERATION generation={state["generation"] + 1}/{config["generations"]} '
-        f"best_exact={worst} mean_first_round={first_mean:.3f} "
-        f"run_best_exact={run_worst} run_mean_first_round={run_first_mean:.3f}",
+        f"best_exact={worst} mean_exact={exact_mean:.3f} mean_first_round={first_mean:.3f} "
+        f"run_best_exact={run_worst} run_mean_exact={run_exact_mean:.3f} "
+        f"run_mean_first_round={run_first_mean:.3f}",
         flush=True,
     )
 
@@ -500,7 +506,14 @@ def run_selftest():
     assert fitness([
         {"best_exact": 2, "first_round_at_best": 100},
         {"best_exact": 10, "first_round_at_best": 1},
-    ]) == (10, 50.5)
+    ]) == (10, 6.0, 50.5)
+    assert fitness([
+        {"best_exact": 6, "first_round_at_best": 1},
+        {"best_exact": 7, "first_round_at_best": 1},
+    ]) < fitness([
+        {"best_exact": 7, "first_round_at_best": 1},
+        {"best_exact": 7, "first_round_at_best": 1},
+    ])
     with tempfile.TemporaryDirectory(prefix="evolve-selftest-") as directory:
         root = Path(directory)
         stub = root / "stub-farm.py"
