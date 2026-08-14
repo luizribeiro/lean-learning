@@ -19,3 +19,6 @@ Columns: date, target `(s,t,n)`, tool and budget, RNG seeds, outcome
 | 2026-08-13 | (3,10,40) GPU farm | 4.3B chain-iters, 211 s | 20260813 | exact α = 11 (deficit 2) |
 | 2026-08-13 | (3,9,35) GPU farm, default policy | 222B chain-iters, 13312 rounds | 20260813 | exact α = 10 (deficit 2); paused for policy evolution, v1 checkpoint + binary preserved in campaigns/ |
 | 2026-08-13 | (3,8,27) policy evolution | 3 generations, 108 trials | driver default | NULL RESULT: fitness landscape flat (all trials α = 8, deficit 1) — trial budgets cannot observe deficit-0 events; repointed evolution at (3,7,22) where witnesses are observable |
+| 2026-08-13 | (3,7,22) policy evolution, graded fitness | 30 generations, ~1900 trials | driver default | SUCCESS: 4-for-4 witness-finding policy by gen 20 (best.policy: add-bias -1249, remove-bias 41, random-skip 1, greedy-samples 10, tabu-tenure 14, growth-multiplier 8, stall-rounds 6) |
+| 2026-08-14 | (3,8,27) transfer test, default vs evolved | 3 seeds x 168M chain-iters each | 1-3 | both deficit 1; evolved policy halves claim volume (117k vs 224k) |
+| 2026-08-14 | (3,7,22) witness hunt, evolved policy | 1M chain-iters, 0.19 s | 5 | WITNESS found and kernel-checked: r37Witness22Bits_isRamseyWitness (R(3,7) >= 23, tight) |
