@@ -201,10 +201,10 @@ path is supplied with `--checkpoint`.
 `t`, `n`, `--chains`, `--iters-per-round`, and `--rng-seed` may be omitted and restored from the
 versioned header; explicitly supplied values must match. The complete search policy is also
 persisted and restored. Any explicitly supplied policy key must match its checkpoint value, which
-prevents a resumed chain population from silently mixing policies. Policy-aware checkpoints use
-format version 2; older checkpoints are refused with an incompatibility message. The file contains
-an ABI-stamped header and raw chain states, so incompatible versions and parameter mismatches are
-refused.
+prevents a resumed chain population from silently mixing policies. Mode- and policy-aware
+checkpoints use format version 3; older checkpoints are refused with an incompatibility message.
+The file contains an ABI-stamped header and raw chain states, so incompatible versions and
+parameter mismatches are refused.
 
 `--journal` is append-only and writes one flushed line for each strictly better exact finalist,
 including its cumulative round, chain-iteration count, exact independence number, and one-line
@@ -265,6 +265,68 @@ Run its differential and search checks, then start a hunt from random colorings:
 The positional arguments are the comma-separated thresholds and `n`. Optional controls are
 `--restarts`, `--max-iters` per restart, `--rng-seed`, `--tabu-tenure`, and `--temperature`.
 The tool supports `n <= 64`, thresholds at least 3, and two, three, or four colors.
+
+### Metal multicolor chain farm
+
+The Metal farm also runs thousands of independent proper-coloring searches through the same
+round dispatch, stagnation restart, checkpoint/resume, journal, and Ctrl-C infrastructure used by
+the triangle-free mode:
+
+```sh
+./ramsey-farm --colors 3,3,3 16 --chains 4096 --iters-per-round 1024 \
+  --max-rounds 16 --rng-seed 20260814
+./ramsey-farm --colors 3,3,5 45 --chains 32768 --iters-per-round 256 \
+  --max-rounds 128 --checkpoint r335-45.chk --journal r335-45.log
+```
+
+`--colors t1,t2[,t3[,t4]] n` accepts two to four colors, `n <= 64`, and thresholds
+from 3 through 5 only. The threshold cap is intentional: Metal shading language has no recursion,
+so the GPU delta counter uses bounded specialized loops—common-neighborhood popcount for
+triangles, edges in the common neighborhood for `K_4`, and triangles in it for `K_5`.
+
+Each chain stores one adjacency plane per color. Those planes partition the edges of `K_n`; a move
+clears an edge in its old plane and sets it in a new plane, with no separate color map. The exact
+objective is the sum of monochromatic forbidden-clique counts and is updated from the two
+cliques-through-edge deltas. Random proper colorings seed chains, while a 16-entry `(edge,
+old-color)` tabu ring, fixed-point noise, and stagnation restarts provide diversification.
+
+GPU state remains untrusted. Before a zero objective or persisted finalist is accepted, the host
+checks every plane for symmetry, diagonal and out-of-range bits, checks that planes are pairwise
+disjoint and cover every edge of `K_n`, and recounts every forbidden clique with
+`ramsey_common.h`. Only an exact zero is printed, in the same `List (List Nat)` plane format as
+`multicolor-search`. The result should still be passed to `multicolorCheck_sound (by rfl)` for the
+final Lean kernel trust boundary. Checkpoint format version 3 records the mode, color count, and
+all thresholds; old versions and explicit mode or target mismatches are refused.
+
+In multicolor mode, `--journal FILE` appends and flushes one line for every strictly better
+CPU-verified objective:
+
+```text
+round=R iterations=I objective=O planes=[[...],[...],...]
+```
+
+The plane lists contain the same upper-triangular decimal rows as successful witness output.
+
+`--bench` now reports both the original `(3,10,40)` comparison and a `[3,3,5] n=45`
+GPU-chain-iterations/s comparison against `multicolor-search`. Build both CPU tools first; use
+`RAMSEY_SEARCH_CPU` and `RAMSEY_MULTICOLOR_CPU` to override their paths. On an Apple M3 Ultra
+sharing the GPU with another campaign on 2026-08-14, the default protocol measured 73,108
+multicolor GPU chain-iterations/second versus 7,506 single-thread CPU iterations/second, a
+9.739x ratio. The CPU side used one restart, 20,000 iterations, seed 1, tabu tenure 13, and
+temperature 0.7. These are point-in-time engine iteration rates, not identical instruction mixes.
+
+Bounded demonstrations from the same shared-device run used 1,024 chains, 256 iterations per
+round, and 32 rounds for the frontier cases:
+
+| Target | Result | Best exact objective | CPU baseline | Elapsed |
+| --- | --- | ---: | ---: | ---: |
+| `[3,3,3] n=16` | witness found and CPU-confirmed | 0 | — | 0.497 s |
+| `[3,3,5] n=44` | not found | 45 | 42 | 124.838 s |
+| `[3,3,5] n=45` | not found | 53 | 46 | 134.719 s |
+
+The n=16 run used 4,096 chains and 1,024 iterations per round and found its witness in the first
+round. The frontier numbers are search baselines only; neither nonzero result is evidence of
+nonexistence.
 
 On success, the program emits all color planes as an upper-triangular `List (List Nat)`. Paste
 that value into a Lean definition and certify it with

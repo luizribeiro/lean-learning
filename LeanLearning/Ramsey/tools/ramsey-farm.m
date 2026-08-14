@@ -21,17 +21,13 @@
 #include <time.h>
 #include <unistd.h>
 
-#if __has_include("ramsey_common.h")
 #include "ramsey_common.h"
-#else
-#include "/Users/luiz/lean-learning/LeanLearning/Ramsey/tools/ramsey_common.h"
-#endif
 
 enum {
     MAX_COLORS = 4,
     RECENT_FLIPS = 16,
     FINALISTS_PER_ROUND = 4,
-    CHECKPOINT_VERSION = 2,
+    CHECKPOINT_VERSION = 3,
     CHAIN_STATE_SIZE = 1632,
     COLOR_CHAIN_STATE_SIZE = 6248,
     /* 130 follows the conventional 128 + SIGINT exit-status encoding. */
@@ -43,7 +39,7 @@ static volatile sig_atomic_t interrupt_count = 0;
 static uint32_t selftest_interrupt_at_round = 0;
 static bool selftest_fail_journal_append = false;
 
-/* Keep this layout synchronized with MSL ChainState: recent[16] and the 1632-byte assert. */
+/* Keep this layout synchronized with MSL ChainState and the size/offset asserts. */
 typedef struct {
     uint64_t rows[MAX_VERTICES];
     uint64_t best_rows[MAX_VERTICES];
@@ -173,6 +169,8 @@ typedef struct {
 typedef struct {
     int t;
     int n;
+    int k;
+    int thresholds[MAX_COLORS];
     uint32_t chains;
     uint32_t iterations_per_round;
     uint32_t max_rounds;
@@ -183,6 +181,7 @@ typedef struct {
     const char *resume_path;
     const char *journal_path;
     bool t_n_explicit;
+    bool colors_mode;
     bool chains_explicit;
     bool iterations_explicit;
     bool max_rounds_explicit;
@@ -200,6 +199,8 @@ typedef struct {
     bool rng_distinct;
     Graph graph;
     Graph exact_graph;
+    FarmColoring coloring;
+    FarmColoring exact_coloring;
     int best_sampled;
     int best_exact;
     uint64_t chain_iterations;
@@ -229,6 +230,9 @@ typedef struct {
     uint32_t best_exact;
     uint32_t first_round_at_best;
     Policy policy;
+    uint32_t mode;
+    uint32_t color_count;
+    uint32_t thresholds[MAX_COLORS];
     uint32_t reserved;
     uint64_t rng_seed;
     uint64_t completed_rounds;
@@ -237,17 +241,19 @@ typedef struct {
     uint64_t restart_count;
     uint64_t batch_checked;
     uint64_t exact_rows[MAX_VERTICES];
+    uint64_t exact_color_rows[MAX_COLORS][MAX_VERTICES];
 } CheckpointHeader;
 
 typedef struct {
     CheckpointHeader header;
-    ChainState *states;
+    void *states;
 } CheckpointData;
 
 typedef struct {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline;
+    id<MTLComputePipelineState> color_pipeline;
 } MetalFarm;
 
 typedef struct {
@@ -259,6 +265,7 @@ typedef struct {
 typedef struct {
     id<MTLBuffer> buffer;
     ChainState *states;
+    ColorChainState *color_states;
     uint32_t *last_claims;
     uint64_t *seen_hashes;
     FinalistTracker tracker;
@@ -674,6 +681,17 @@ static bool coloring_exact_gate(const FarmColoring *coloring) {
     return coloring_partition_valid(coloring) && coloring_objective(coloring) == 0;
 }
 
+static uint64_t coloring_hash(const FarmColoring *coloring) {
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (int color = 0; color < coloring->k; ++color) {
+        for (int u = 0; u < coloring->n; ++u) {
+            hash ^= coloring->planes[color].rows[u];
+            hash *= UINT64_C(1099511628211);
+        }
+    }
+    return hash;
+}
+
 static void print_coloring(FILE *stream, const FarmColoring *coloring) {
     fprintf(stream, "[\n");
     for (int color = 0; color < coloring->k; ++color) {
@@ -783,7 +801,8 @@ static CheckpointHeader make_checkpoint_header(const Options *options,
     memcpy(header.magic, CHECKPOINT_MAGIC, sizeof(header.magic));
     header.version = CHECKPOINT_VERSION;
     header.header_size = (uint32_t)sizeof(header);
-    header.chain_state_size = CHAIN_STATE_SIZE;
+    header.chain_state_size =
+        options->colors_mode ? COLOR_CHAIN_STATE_SIZE : CHAIN_STATE_SIZE;
     header.t = (uint32_t)options->t;
     header.n = (uint32_t)options->n;
     header.chain_count = options->chains;
@@ -794,6 +813,11 @@ static CheckpointHeader make_checkpoint_header(const Options *options,
     header.best_exact = (uint32_t)result->best_exact;
     header.first_round_at_best = result->first_round_at_best;
     header.policy = options->policy;
+    header.mode = options->colors_mode ? 1 : 0;
+    header.color_count = (uint32_t)options->k;
+    for (int color = 0; color < MAX_COLORS; ++color) {
+        header.thresholds[color] = (uint32_t)options->thresholds[color];
+    }
     header.rng_seed = options->rng_seed;
     header.completed_rounds = result->rounds;
     header.chain_iterations = result->chain_iterations;
@@ -801,11 +825,15 @@ static CheckpointHeader make_checkpoint_header(const Options *options,
     header.restart_count = result->restarts;
     header.batch_checked = result->batch_checked;
     memcpy(header.exact_rows, result->exact_graph.rows, sizeof(header.exact_rows));
+    for (int color = 0; color < MAX_COLORS; ++color) {
+        memcpy(header.exact_color_rows[color], result->exact_coloring.planes[color].rows,
+               sizeof(header.exact_color_rows[color]));
+    }
     return header;
 }
 
 static bool write_checkpoint_image(const char *path, const CheckpointHeader *header,
-                                   const ChainState *states) {
+                                   const void *states) {
     size_t temporary_length = strlen(path) + sizeof(".tmp");
     char *temporary = malloc(temporary_length);
     if (temporary == NULL) return false;
@@ -825,7 +853,7 @@ static bool write_checkpoint_image(const char *path, const CheckpointHeader *hea
 }
 
 static bool write_checkpoint(const char *path, const Options *options,
-                             const FarmResult *result, const ChainState *states) {
+                             const FarmResult *result, const void *states) {
     CheckpointHeader header = make_checkpoint_header(options, result);
     if (!write_checkpoint_image(path, &header, states)) return false;
     printf("checkpoint: wrote %s at round=%u\n", path, result->rounds);
@@ -838,16 +866,25 @@ static bool validate_checkpoint_header(const CheckpointHeader *header, off_t fil
     bool magic = memcmp(header->magic, CHECKPOINT_MAGIC, sizeof(header->magic)) == 0;
     if (magic && header->version != CHECKPOINT_VERSION) {
         if (report) {
-            fprintf(stderr, "checkpoint version %u is incompatible; expected policy-aware "
+            fprintf(stderr, "checkpoint version %u is incompatible; expected mode-aware "
                             "version %u\n", header->version, CHECKPOINT_VERSION);
         }
         return false;
     }
+    uint32_t expected_state_size =
+        header->mode == 1 ? COLOR_CHAIN_STATE_SIZE : CHAIN_STATE_SIZE;
     bool identity = magic && header->version == CHECKPOINT_VERSION &&
                     header->header_size == sizeof(*header) &&
-                    header->chain_state_size == CHAIN_STATE_SIZE;
+                    header->chain_state_size == expected_state_size;
+    bool classic_bounds = header->mode == 0 && header->t >= 2 && header->t <= header->n &&
+                          header->color_count == 0;
+    bool color_bounds = header->mode == 1 && header->color_count >= 2 &&
+                        header->color_count <= MAX_COLORS;
+    for (uint32_t color = 0; color < header->color_count && color_bounds; ++color) {
+        color_bounds = header->thresholds[color] >= 3 && header->thresholds[color] <= 5;
+    }
     bool bounds = header->n >= 2 && header->n <= MAX_VERTICES &&
-                  header->t >= 2 && header->t <= header->n && header->chain_count != 0 &&
+                  (classic_bounds || color_bounds) && header->chain_count != 0 &&
                   header->iterations_per_round != 0 && header->checkpoint_every != 0 &&
                   header->completed_rounds <= UINT32_MAX &&
                   header->first_round_at_best <= header->completed_rounds &&
@@ -863,8 +900,21 @@ static bool validate_checkpoint_header(const CheckpointHeader *header, off_t fil
 
 static bool apply_checkpoint_options(const CheckpointHeader *header, Options *options,
                                      bool report) {
-    bool mismatch = (options->t_n_explicit &&
-                     (options->t != (int)header->t || options->n != (int)header->n)) ||
+    bool target_mismatch = false;
+    if (options->t_n_explicit) {
+        target_mismatch = options->colors_mode != (header->mode == 1) ||
+                          options->n != (int)header->n;
+        if (!target_mismatch && options->colors_mode) {
+            target_mismatch = options->k != (int)header->color_count;
+            for (int color = 0; color < options->k && !target_mismatch; ++color) {
+                target_mismatch =
+                    options->thresholds[color] != (int)header->thresholds[color];
+            }
+        } else if (!target_mismatch) {
+            target_mismatch = options->t != (int)header->t;
+        }
+    }
+    bool mismatch = target_mismatch ||
                     (options->chains_explicit && options->chains != header->chain_count) ||
                     (options->iterations_explicit &&
                      options->iterations_per_round != header->iterations_per_round) ||
@@ -879,6 +929,11 @@ static bool apply_checkpoint_options(const CheckpointHeader *header, Options *op
     }
     options->t = (int)header->t;
     options->n = (int)header->n;
+    options->colors_mode = header->mode == 1;
+    options->k = (int)header->color_count;
+    for (int color = 0; color < MAX_COLORS; ++color) {
+        options->thresholds[color] = (int)header->thresholds[color];
+    }
     options->chains = header->chain_count;
     options->iterations_per_round = header->iterations_per_round;
     options->rng_seed = header->rng_seed;
@@ -893,13 +948,30 @@ static bool apply_checkpoint_options(const CheckpointHeader *header, Options *op
 }
 
 static bool validate_checkpoint_summary(const CheckpointHeader *header, bool report) {
-    bool bounds = header->best_sampled >= 1 && header->best_sampled <= header->n + 1 &&
-                  header->best_exact >= 1 && header->best_exact <= header->n + 1;
+    uint32_t maximum = header->mode == 1 ? INT_MAX : header->n + 1;
+    uint32_t minimum = header->mode == 1 ? 0 : 1;
+    bool bounds = header->best_sampled >= minimum && header->best_sampled <= maximum &&
+                  header->best_exact >= minimum && header->best_exact <= maximum;
     if (!bounds) {
         if (report) fprintf(stderr, "checkpoint summary bounds are invalid\n");
         return false;
     }
-    if (header->best_exact == header->n + 1) return true;
+    if ((header->mode == 0 && header->best_exact == header->n + 1) ||
+        (header->mode == 1 && header->best_exact == INT_MAX)) return true;
+    if (header->mode == 1) {
+        FarmColoring coloring = {.n = (int)header->n, .k = (int)header->color_count};
+        for (int color = 0; color < MAX_COLORS; ++color) {
+            coloring.thresholds[color] = (int)header->thresholds[color];
+            coloring.planes[color] =
+                graph_from_rows(header->exact_color_rows[color], (int)header->n);
+        }
+        bool verified = coloring_partition_valid(&coloring) &&
+                        coloring_objective(&coloring) == header->best_exact;
+        if (!verified && report) {
+            fprintf(stderr, "checkpoint's persisted multicolor finalist failed CPU verification\n");
+        }
+        return verified;
+    }
     Graph graph = graph_from_rows(header->exact_rows, (int)header->n);
     bool verified = graph_representation_valid(&graph) && !has_clique(&graph, 3, false) &&
                     exact_independence_number(&graph, 1) == (int)header->best_exact;
@@ -922,7 +994,8 @@ static bool load_checkpoint(const char *path, Options *options, CheckpointData *
     bool ok = !unreadable && validate_checkpoint_header(&data->header, status.st_size, report) &&
               apply_checkpoint_options(&data->header, options, report) &&
               validate_checkpoint_summary(&data->header, report);
-    size_t bytes = ok ? (size_t)data->header.chain_count * sizeof(ChainState) : 0;
+    size_t bytes = ok ? (size_t)data->header.chain_count *
+                        data->header.chain_state_size : 0;
     if (ok) {
         data->states = malloc(bytes);
         if (data->states == NULL || !read_full(fd, data->states, bytes)) {
@@ -952,6 +1025,13 @@ static void restore_checkpoint_result(const CheckpointHeader *header, FarmResult
     result->batch_checked = header->batch_checked;
     result->exact_graph.n = (int)header->n;
     memcpy(result->exact_graph.rows, header->exact_rows, sizeof(header->exact_rows));
+    result->exact_coloring.n = (int)header->n;
+    result->exact_coloring.k = (int)header->color_count;
+    for (int color = 0; color < MAX_COLORS; ++color) {
+        result->exact_coloring.thresholds[color] = (int)header->thresholds[color];
+        result->exact_coloring.planes[color] =
+            graph_from_rows(header->exact_color_rows[color], (int)header->n);
+    }
 }
 
 static bool append_journal(FILE *journal, uint32_t round, const FarmResult *result,
@@ -964,6 +1044,24 @@ static bool append_journal(FILE *journal, uint32_t round, const FarmResult *resu
         uint64_t lower = u == 63 ? UINT64_MAX : (UINT64_C(1) << (u + 1)) - 1;
         if (fprintf(journal, "%" PRIu64 "%s", graph->rows[u] & ~lower,
                     u + 1 == graph->n ? "]\n" : ",") < 0) return false;
+    }
+    return fflush(journal) == 0;
+}
+
+static bool append_color_journal(FILE *journal, uint32_t round, const FarmResult *result,
+                                 const FarmColoring *coloring) {
+    if (journal == NULL) return true;
+    if (selftest_fail_journal_append) return false;
+    if (fprintf(journal, "round=%u iterations=%" PRIu64 " objective=%d planes=",
+                round, result->chain_iterations, result->best_exact) < 0) return false;
+    if (fprintf(journal, "[") < 0) return false;
+    for (int color = 0; color < coloring->k; ++color) {
+        if (fprintf(journal, "[") < 0) return false;
+        for (int u = 0; u < coloring->n; ++u) {
+            if (fprintf(journal, "%" PRIu64 "%s", upper_row(&coloring->planes[color], u),
+                        u + 1 == coloring->n ? "]" : ",") < 0) return false;
+        }
+        if (fprintf(journal, "%s", color + 1 == coloring->k ? "]\n" : ",") < 0) return false;
     }
     return fflush(journal) == 0;
 }
@@ -991,6 +1089,18 @@ static bool make_metal_farm(MetalFarm *farm) {
         fprintf(stderr, "Metal pipeline creation failed: %s\n", error.localizedDescription.UTF8String);
         return false;
     }
+    id<MTLFunction> color_function = [library newFunctionWithName:@"hunt_colors"];
+    if (color_function == nil) {
+        fprintf(stderr, "Metal function hunt_colors was not found\n");
+        return false;
+    }
+    farm->color_pipeline =
+        [farm->device newComputePipelineStateWithFunction:color_function error:&error];
+    if (farm->color_pipeline == nil) {
+        fprintf(stderr, "Metal multicolor pipeline creation failed: %s\n",
+                error.localizedDescription.UTF8String);
+        return false;
+    }
     farm->queue = [farm->device newCommandQueue];
     if (farm->queue == nil) {
         fprintf(stderr, "Metal command queue creation failed\n");
@@ -1007,11 +1117,13 @@ static bool dispatch_round(const MetalFarm *farm, id<MTLBuffer> states,
         fprintf(stderr, "Metal command allocation failed\n");
         return false;
     }
-    [encoder setComputePipelineState:farm->pipeline];
+    id<MTLComputePipelineState> pipeline =
+        params->mode == 1 ? farm->color_pipeline : farm->pipeline;
+    [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:states offset:0 atIndex:0];
     [encoder setBytes:params length:sizeof(*params) atIndex:1];
-    NSUInteger width = farm->pipeline.threadExecutionWidth;
-    NSUInteger maximum = farm->pipeline.maxTotalThreadsPerThreadgroup;
+    NSUInteger width = pipeline.threadExecutionWidth;
+    NSUInteger maximum = pipeline.maxTotalThreadsPerThreadgroup;
     NSUInteger step = width == 0 ? 1 : width;
     NSUInteger group = step;
     while (group + step <= maximum && group < 256) {
@@ -1029,16 +1141,19 @@ static bool dispatch_round(const MetalFarm *farm, id<MTLBuffer> states,
     return true;
 }
 
-static bool rng_streams_are_distinct(const ChainState *states, uint32_t count) {
+static bool rng_streams_are_distinct(const void *states, uint32_t count,
+                                     size_t state_size, size_t rng_offset) {
+    const uint8_t *bytes = states;
     uint32_t checked = count < 128 ? count : 128;
     for (uint32_t i = 0; i < checked; ++i) {
-        if (states[i].rng == 0) {
-            return false;
-        }
+        uint64_t current;
+        memcpy(&current, bytes + (size_t)i * state_size + rng_offset, sizeof(current));
+        if (current == 0) return false;
         for (uint32_t j = 0; j < i; ++j) {
-            if (states[i].rng == states[j].rng) {
-                return false;
-            }
+            uint64_t previous;
+            memcpy(&previous, bytes + (size_t)j * state_size + rng_offset,
+                   sizeof(previous));
+            if (current == previous) return false;
         }
     }
     return true;
@@ -1064,6 +1179,121 @@ static bool audit_triangle_free_batch(const ChainState *states, const Options *o
             result->invariant_ok = false;
             return false;
         }
+    }
+    return true;
+}
+
+static bool audit_coloring_batch(const ColorChainState *states, const Options *options,
+                                 bool enabled, FarmResult *result) {
+    uint32_t batch = enabled ? (options->chains < 256 ? options->chains : 256) : 0;
+    for (uint32_t chain = 0; chain < batch; ++chain) {
+        FarmColoring coloring =
+            coloring_from_rows(states[chain].rows, options->n, options->k,
+                               options->thresholds);
+        ++result->batch_checked;
+        if (!coloring_partition_valid(&coloring) ||
+            coloring_objective(&coloring) != states[chain].objective) {
+            fprintf(stderr, "GPU multicolor invariant failed at chain %u\n", chain);
+            result->invariant_ok = false;
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool measure_color_finalist(const FarmColoring *coloring, int claimed,
+                                   uint32_t round, bool verbose, FinalistTracker *tracker,
+                                   FILE *journal, FarmResult *result) {
+    if (!coloring_partition_valid(coloring)) {
+        result->invariant_ok = false;
+        return false;
+    }
+    uint64_t hash = coloring_hash(coloring);
+    if (hash_seen(tracker->hashes, tracker->count, hash)) return false;
+    if (tracker->count < tracker->capacity) tracker->hashes[tracker->count++] = hash;
+    uint64_t exact64 = coloring_objective(coloring);
+    if (exact64 > INT_MAX || exact64 != (uint64_t)claimed) {
+        result->invariant_ok = false;
+        return false;
+    }
+    int exact = (int)exact64;
+    if (exact == 0) {
+        result->found = true;
+        result->coloring = *coloring;
+    }
+    if (exact < result->best_exact) {
+        result->best_exact = exact;
+        result->first_round_at_best = round + 1;
+        result->exact_coloring = *coloring;
+        if (verbose) {
+            printf("round=%u best-exact-objective=%d (CPU verified)\n", round + 1, exact);
+            fflush(stdout);
+        }
+        if (!append_color_journal(journal, round + 1, result, coloring)) {
+            fprintf(stderr, "warning: could not append finalist journal; search continues\n");
+        } else if (journal != NULL) {
+            ++result->journal_entries;
+        }
+    }
+    return true;
+}
+
+static bool verify_color_claims_and_track_best(ColorChainState *states, const Options *options,
+                                               uint32_t round, uint32_t *last_claims,
+                                               bool verbose, FinalistTracker *tracker,
+                                               FILE *journal, FarmResult *result) {
+    for (uint32_t chain = 0; chain < options->chains; ++chain) {
+        ColorChainState *state = &states[chain];
+        if (state->best <= INT_MAX && (int)state->best < result->best_sampled) {
+            result->best_sampled = (int)state->best;
+            FarmColoring best =
+                coloring_from_rows(state->best_rows, options->n, options->k,
+                                   options->thresholds);
+            if (verbose) {
+                printf("round=%u best-sampled-objective=%d chain=%u\n",
+                       round + 1, result->best_sampled, chain);
+                fflush(stdout);
+            }
+            (void)measure_color_finalist(&best, result->best_sampled, round, verbose,
+                                         tracker, journal, result);
+            if (!result->invariant_ok || result->found) return result->invariant_ok;
+        }
+        if (state->claim_serial == last_claims[chain]) continue;
+        last_claims[chain] = state->claim_serial;
+        ++result->claims_checked;
+        FarmColoring claim =
+            coloring_from_rows(state->claim_rows, options->n, options->k,
+                               options->thresholds);
+        if (coloring_exact_gate(&claim)) {
+            result->found = true;
+            result->coloring = claim;
+            (void)measure_color_finalist(&claim, 0, round, verbose, tracker, journal, result);
+            return result->invariant_ok;
+        }
+    }
+    return true;
+}
+
+static bool track_color_round_finalists(const ColorChainState *states, const Options *options,
+                                        uint32_t round, bool verbose,
+                                        FinalistTracker *tracker, FILE *journal,
+                                        FarmResult *result) {
+    int measured = 0;
+    for (int objective = result->best_sampled;
+         objective < INT_MAX && measured < FINALISTS_PER_ROUND; ++objective) {
+        bool saw_objective = false;
+        for (uint32_t chain = 0;
+             chain < options->chains && measured < FINALISTS_PER_ROUND; ++chain) {
+            if (states[chain].best != (uint32_t)objective) continue;
+            saw_objective = true;
+            FarmColoring coloring =
+                coloring_from_rows(states[chain].best_rows, options->n, options->k,
+                                   options->thresholds);
+            if (measure_color_finalist(&coloring, objective, round, verbose, tracker,
+                                       journal, result)) ++measured;
+            if (!result->invariant_ok || result->found) return result->invariant_ok;
+        }
+        if (!saw_objective) break;
     }
     return true;
 }
@@ -1162,14 +1392,20 @@ static bool track_round_finalists(const ChainState *states, const Options *optio
     return true;
 }
 
-static void restart_stagnant_chains(ChainState *states, const Options *options,
-                                    FarmResult *result) {
+static void restart_stagnant_chains(void *states, size_t state_size,
+                                    size_t stagnation_offset, size_t initialized_offset,
+                                    const Options *options, FarmResult *result) {
+    uint8_t *bytes = states;
     uint64_t stall_limit = (uint64_t)options->iterations_per_round *
                            options->policy.stall_rounds;
     for (uint32_t chain = 0; chain < options->chains; ++chain) {
-        if (states[chain].stagnation > stall_limit) {
-            states[chain].initialized = 0;
-            states[chain].stagnation = 0;
+        uint32_t *stagnation =
+            (uint32_t *)(bytes + (size_t)chain * state_size + stagnation_offset);
+        uint32_t *initialized =
+            (uint32_t *)(bytes + (size_t)chain * state_size + initialized_offset);
+        if (*stagnation > stall_limit) {
+            *initialized = 0;
+            *stagnation = 0;
             ++result->restarts;
         }
     }
@@ -1178,7 +1414,8 @@ static void restart_stagnant_chains(ChainState *states, const Options *options,
 static bool prepare_farm_host(const MetalFarm *farm, const Options *options,
                               const CheckpointData *resume, FarmResult *result,
                               FarmHost *host) {
-    size_t state_bytes = (size_t)options->chains * sizeof(ChainState);
+    size_t state_size = options->colors_mode ? sizeof(ColorChainState) : sizeof(ChainState);
+    size_t state_bytes = (size_t)options->chains * state_size;
     host->buffer = [farm->device newBufferWithLength:state_bytes
                                              options:MTLResourceStorageModeShared];
     if (host->buffer == nil) {
@@ -1187,6 +1424,7 @@ static bool prepare_farm_host(const MetalFarm *farm, const Options *options,
         return false;
     }
     host->states = host->buffer.contents;
+    host->color_states = host->buffer.contents;
     if (resume == NULL) memset(host->states, 0, state_bytes);
     else {
         memcpy(host->states, resume->states, state_bytes);
@@ -1198,7 +1436,8 @@ static bool prepare_farm_host(const MetalFarm *farm, const Options *options,
     if (host->last_claims == NULL || host->seen_hashes == NULL) return false;
     if (resume != NULL) {
         for (uint32_t chain = 0; chain < options->chains; ++chain) {
-            host->last_claims[chain] = host->states[chain].claim_serial;
+            host->last_claims[chain] = options->colors_mode ?
+                host->color_states[chain].claim_serial : host->states[chain].claim_serial;
         }
     }
     host->tracker = (FinalistTracker){host->seen_hashes, 0, capacity};
@@ -1219,7 +1458,7 @@ static void cleanup_farm_host(FarmHost *host) {
 }
 
 static bool maybe_checkpoint_round(const Options *options, const FarmResult *result,
-                                   const ChainState *states, bool final_tail,
+                                   const void *states, bool final_tail,
                                    uint32_t *checkpointed_round) {
     bool checkpoint_due = options->checkpoint_path != NULL && result->io_ok &&
                           result->invariant_ok &&
@@ -1236,8 +1475,8 @@ static FarmResult run_farm(const MetalFarm *farm, const Options *options,
                            const CheckpointData *resume, bool verify_batch, bool verbose) {
     FarmResult result = {.invariant_ok = true,
                          .rng_distinct = true,
-                         .best_sampled = options->n + 1,
-                         .best_exact = options->n + 1,
+                         .best_sampled = options->colors_mode ? INT_MAX : options->n + 1,
+                         .best_exact = options->colors_mode ? INT_MAX : options->n + 1,
                          .io_ok = true};
     FarmHost host = {0};
     if (!prepare_farm_host(farm, options, resume, &result, &host)) {
@@ -1266,7 +1505,12 @@ static FarmResult run_farm(const MetalFarm *farm, const Options *options,
                                .round = round,
                                .padding = 0,
                                .seed = options->rng_seed,
-                               .policy = options->policy};
+                               .policy = options->policy,
+                               .mode = options->colors_mode ? 1u : 0u,
+                               .color_count = (uint32_t)options->k};
+        for (int color = 0; color < MAX_COLORS; ++color) {
+            params.thresholds[color] = (uint32_t)options->thresholds[color];
+        }
         if (!dispatch_round(farm, host.buffer, &params)) {
             result.invariant_ok = false;
             break;
@@ -1277,24 +1521,50 @@ static FarmResult run_farm(const MetalFarm *farm, const Options *options,
         if (selftest_interrupt_at_round == result.rounds) interrupt_count = 1;
 
         if (round == 0) {
-            result.rng_distinct = rng_streams_are_distinct(host.states, options->chains);
+            result.rng_distinct = options->colors_mode ?
+                rng_streams_are_distinct(host.color_states, options->chains,
+                                         sizeof(ColorChainState),
+                                         offsetof(ColorChainState, rng)) :
+                rng_streams_are_distinct(host.states, options->chains, sizeof(ChainState),
+                                         offsetof(ChainState, rng));
         }
 
-        if (!audit_triangle_free_batch(host.states, options, verify_batch, &result)) {
+        bool audited = options->colors_mode ?
+            audit_coloring_batch(host.color_states, options, verify_batch, &result) :
+            audit_triangle_free_batch(host.states, options, verify_batch, &result);
+        if (!audited) {
             break;
         }
-        if (!verify_claims_and_track_best(host.states, options, round, minimum, maximum,
-                                          host.last_claims, verbose, &host.tracker, host.journal,
-                                          &result) ||
+        bool verified = options->colors_mode ?
+            verify_color_claims_and_track_best(host.color_states, options, round,
+                                               host.last_claims,
+                                               verbose, &host.tracker, host.journal, &result) :
+            verify_claims_and_track_best(host.states, options, round, minimum, maximum,
+                                         host.last_claims, verbose, &host.tracker, host.journal,
+                                         &result);
+        if (!verified ||
             result.found) {
             break;
         }
-        if (!track_round_finalists(host.states, options, round, verbose, &host.tracker,
-                                   host.journal, &result) ||
+        bool tracked = options->colors_mode ?
+            track_color_round_finalists(host.color_states, options, round, verbose,
+                                        &host.tracker,
+                                        host.journal, &result) :
+            track_round_finalists(host.states, options, round, verbose, &host.tracker,
+                                  host.journal, &result);
+        if (!tracked ||
             result.found) {
             break;
         }
-        restart_stagnant_chains(host.states, options, &result);
+        if (options->colors_mode) {
+            restart_stagnant_chains(host.color_states, sizeof(ColorChainState),
+                                    offsetof(ColorChainState, stagnation),
+                                    offsetof(ColorChainState, initialized), options, &result);
+        } else {
+            restart_stagnant_chains(host.states, sizeof(ChainState),
+                                    offsetof(ChainState, stagnation),
+                                    offsetof(ChainState, initialized), options, &result);
+        }
         if (!maybe_checkpoint_round(options, &result, host.states, false,
                                     &checkpointed_round)) {
             result.io_ok = false;
@@ -1733,10 +2003,6 @@ static bool multicolor_gate_selftest(void) {
     rows[0][1] = UINT64_C(1);
     FarmColoring valid = coloring_from_rows(rows, 2, 2, thresholds);
     if (!coloring_exact_gate(&valid)) return false;
-    FILE *sink = tmpfile();
-    if (sink == NULL) return false;
-    print_coloring(sink, &valid);
-    if (fclose(sink) != 0) return false;
     FarmColoring duplicate = valid;
     duplicate.planes[1].rows[0] = UINT64_C(1) << 1;
     duplicate.planes[1].rows[1] = UINT64_C(1);
@@ -1788,6 +2054,77 @@ static bool multicolor_delta_selftest(void) {
         }
     }
     printf("selftest: 4000 bounded t=3..5 edge-delta counts matched ramsey_common.h\n");
+    return true;
+}
+
+static bool multicolor_search_selftest(const MetalFarm *farm, const int *thresholds, int k,
+                                       int n, uint64_t seed, const char *label) {
+    Options options = {.n = n, .k = k, .chains = 256, .iterations_per_round = 256,
+                       .max_rounds = 12, .rng_seed = seed, .policy = DEFAULT_POLICY,
+                       .colors_mode = true};
+    memcpy(options.thresholds, thresholds, (size_t)k * sizeof(*thresholds));
+    FarmResult result = run_farm(farm, &options, NULL, true, false);
+    if (!result.invariant_ok || result.batch_checked == 0 || !result.found ||
+        !coloring_exact_gate(&result.coloring)) {
+        fprintf(stderr, "selftest: GPU/CPU %s witness search FAILED\n", label);
+        return false;
+    }
+    printf("selftest: GPU claim and CPU exact checker agree on %s witness\n", label);
+    return true;
+}
+
+static bool multicolor_resume_selftest(const MetalFarm *farm, uint64_t seed) {
+    char straight_path[64];
+    char split_path[64];
+    if (!make_temporary_path(straight_path) || !make_temporary_path(split_path)) return false;
+    Options base = {.n = 6, .k = 2, .thresholds = {3, 3}, .chains = 32,
+                    .iterations_per_round = 16, .max_rounds = 6, .rng_seed = seed,
+                    .checkpoint_every = 3, .policy = DEFAULT_POLICY, .t_n_explicit = true,
+                    .colors_mode = true, .chains_explicit = true,
+                    .iterations_explicit = true, .max_rounds_explicit = true,
+                    .seed_explicit = true};
+    Options straight_options = base;
+    straight_options.checkpoint_path = straight_path;
+    FarmResult straight = run_farm(farm, &straight_options, NULL, true, false);
+    Options first_options = base;
+    first_options.max_rounds = 3;
+    first_options.checkpoint_path = split_path;
+    FarmResult first = run_farm(farm, &first_options, NULL, true, false);
+    (void)first;
+    Options resumed_options = base;
+    resumed_options.checkpoint_path = split_path;
+    CheckpointData midpoint = {0};
+    bool ok = load_checkpoint(split_path, &resumed_options, &midpoint, false);
+    FarmResult resumed = ok ? run_farm(farm, &resumed_options, &midpoint, true, false) :
+                              (FarmResult){0};
+    free(midpoint.states);
+    CheckpointData straight_data = {0};
+    CheckpointData resumed_data = {0};
+    Options straight_load = base;
+    Options resumed_load = base;
+    ok = ok && load_checkpoint(straight_path, &straight_load, &straight_data, false) &&
+         load_checkpoint(split_path, &resumed_load, &resumed_data, false);
+    size_t bytes = (size_t)base.chains * sizeof(ColorChainState);
+    bool identical = ok && straight.invariant_ok && resumed.invariant_ok &&
+                     farm_summaries_equal(&straight, &resumed) &&
+                     memcmp(&straight_data.header, &resumed_data.header,
+                            sizeof(straight_data.header)) == 0 &&
+                     memcmp(straight_data.states, resumed_data.states, bytes) == 0;
+    Options classic_conflict = {.t = 3, .n = 6, .chains = 32,
+                                .iterations_per_round = 16, .max_rounds = 6,
+                                .rng_seed = seed, .checkpoint_every = 3,
+                                .policy = DEFAULT_POLICY, .t_n_explicit = true};
+    CheckpointData conflict_data = {0};
+    bool mode_rejected = ok &&
+        !load_checkpoint(straight_path, &classic_conflict, &conflict_data, false);
+    free(conflict_data.states);
+    free(straight_data.states);
+    free(resumed_data.states);
+    (void)unlink(straight_path);
+    (void)unlink(split_path);
+    if (!identical || !mode_rejected) return false;
+    printf("selftest: multicolor straight and checkpoint/resume images are byte-identical\n");
+    printf("selftest: multicolor checkpoint refused a mode mismatch\n");
     return true;
 }
 
@@ -1843,12 +2180,27 @@ static bool run_selftest(const MetalFarm *farm, uint64_t seed) {
         return false;
     }
     printf("selftest: distinct seeds produced distinct GPU RNG streams\n");
-    if (!multicolor_gate_selftest() || !multicolor_delta_selftest()) return false;
+    const int t33[] = {3, 3};
+    const int t333[] = {3, 3, 3};
+    const int t44[] = {4, 4};
+    const int t345[] = {3, 4, 5};
+    const int t3333[] = {3, 3, 3, 3};
+    if (!multicolor_search_selftest(farm, t33, 2, 5, seed + 20, "[3,3] n=5") ||
+        !multicolor_search_selftest(farm, t333, 3, 11, seed + 21, "[3,3,3] n=11") ||
+        !multicolor_search_selftest(farm, t44, 2, 12, seed + 23, "[4,4] n=12") ||
+        !multicolor_search_selftest(farm, t345, 3, 14, seed + 24, "[3,4,5] n=14") ||
+        !multicolor_search_selftest(farm, t3333, 4, 11, seed + 25,
+                                    "[3,3,3,3] n=11") ||
+        !multicolor_gate_selftest() || !multicolor_delta_selftest()) return false;
     if (!restart_path_selftest(farm, seed + 2)) {
         return false;
     }
     if (!deterministic_resume_selftest(farm, seed + 3)) {
         fprintf(stderr, "selftest: deterministic checkpoint/resume checks FAILED\n");
+        return false;
+    }
+    if (!multicolor_resume_selftest(farm, seed + 22)) {
+        fprintf(stderr, "selftest: multicolor checkpoint/resume checks FAILED\n");
         return false;
     }
     if (!interrupt_precedence_selftest(farm, seed + 4)) {
@@ -1907,6 +2259,48 @@ static bool cpu_rate(double *rate) {
     return true;
 }
 
+static bool multicolor_cpu_rate(double *rate) {
+    NSString *tool = NSProcessInfo.processInfo.environment[@"RAMSEY_MULTICOLOR_CPU"];
+    if (tool == nil) tool = @"./multicolor-search";
+    if (![[NSFileManager defaultManager] isExecutableFileAtPath:tool]) {
+        fprintf(stderr, "CPU multicolor benchmark tool %s is missing; build "
+                        "multicolor-search or set RAMSEY_MULTICOLOR_CPU\n", tool.UTF8String);
+        return false;
+    }
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:tool];
+    task.arguments = @[@"3,3,5", @"45", @"--restarts", @"1", @"--max-iters", @"20000",
+                       @"--rng-seed", @"1", @"--tabu-tenure", @"13",
+                       @"--temperature", @"0.7"];
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError = pipe;
+    NSError *error = nil;
+    if (![task launchAndReturnError:&error]) {
+        fprintf(stderr, "could not launch CPU multicolor benchmark: %s\n",
+                error.localizedDescription.UTF8String);
+        return false;
+    }
+    NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    NSString *output = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (output == nil) return false;
+    uint64_t iterations = 0;
+    double elapsed = 0.0;
+    const char *text = output.UTF8String;
+    const char *iterations_text = strstr(text, "iterations: ");
+    const char *elapsed_text = strstr(text, "elapsed seconds: ");
+    if (iterations_text == NULL || elapsed_text == NULL ||
+        sscanf(iterations_text, "iterations: %" SCNu64, &iterations) != 1 ||
+        sscanf(elapsed_text, "elapsed seconds: %lf", &elapsed) != 1 ||
+        iterations == 0 || elapsed <= 0.0) {
+        fprintf(stderr, "could not parse CPU multicolor benchmark output:\n%s\n", text);
+        return false;
+    }
+    *rate = (double)iterations / elapsed;
+    return true;
+}
+
 static bool run_benchmark(const MetalFarm *farm, const Options *base) {
     Options options = *base;
     options.t = 10;
@@ -1926,11 +2320,62 @@ static bool run_benchmark(const MetalFarm *farm, const Options *base) {
     printf("GPU_CHAIN_ITERATIONS_PER_SECOND=%.3f\n", gpu_rate);
     printf("CPU_SINGLE_THREAD_ITERATIONS_PER_SECOND=%.3f\n", single_cpu_rate);
     printf("GPU_CPU_RATIO=%.3fx\n", gpu_rate / single_cpu_rate);
+    Options colors = *base;
+    colors.colors_mode = true;
+    colors.t = 0;
+    colors.n = 45;
+    colors.k = 3;
+    colors.thresholds[0] = 3;
+    colors.thresholds[1] = 3;
+    colors.thresholds[2] = 5;
+    colors.chains = colors.chains < 1024 ? colors.chains : 1024;
+    colors.iterations_per_round =
+        colors.iterations_per_round < 256 ? colors.iterations_per_round : 256;
+    colors.max_rounds = colors.max_rounds < 2 ? colors.max_rounds : 2;
+    FarmResult color_gpu = run_farm(farm, &colors, NULL, false, false);
+    if (!color_gpu.invariant_ok || color_gpu.elapsed <= 0.0) return false;
+    double color_gpu_rate = (double)color_gpu.chain_iterations / color_gpu.elapsed;
+    double color_cpu_rate = 0.0;
+    if (!multicolor_cpu_rate(&color_cpu_rate)) return false;
+    printf("bench target=[3,3,5] n=45 chains=%u iterations-per-round=%u rounds=%u\n",
+           colors.chains, colors.iterations_per_round, color_gpu.rounds);
+    printf("MULTICOLOR_CPU_PROTOCOL=restarts=1 max-iters=20000 seed=1 tabu=13 "
+           "temperature=0.7\n");
+    printf("MULTICOLOR_GPU_CHAIN_ITERATIONS_PER_SECOND=%.3f\n", color_gpu_rate);
+    printf("MULTICOLOR_CPU_SINGLE_THREAD_ITERATIONS_PER_SECOND=%.3f\n", color_cpu_rate);
+    printf("MULTICOLOR_GPU_CPU_RATIO=%.3fx\n", color_gpu_rate / color_cpu_rate);
     return true;
 }
 
 static bool format_trial_line(char *line, size_t capacity, const Options *options,
                               const FarmResult *result, double elapsed) {
+    if (options->colors_mode) {
+        char target[64];
+        int target_length;
+        if (options->k == 2) {
+            target_length = snprintf(target, sizeof(target), "[%d,%d] n=%d",
+                                     options->thresholds[0], options->thresholds[1],
+                                     options->n);
+        } else if (options->k == 3) {
+            target_length = snprintf(target, sizeof(target), "[%d,%d,%d] n=%d",
+                                     options->thresholds[0], options->thresholds[1],
+                                     options->thresholds[2], options->n);
+        } else {
+            target_length = snprintf(target, sizeof(target), "[%d,%d,%d,%d] n=%d",
+                                     options->thresholds[0], options->thresholds[1],
+                                     options->thresholds[2], options->thresholds[3], options->n);
+        }
+        if (target_length < 0 || (size_t)target_length >= sizeof(target)) return false;
+        int length = snprintf(line, capacity, "TRIAL target=%s policy_hash=%016" PRIx64
+                              " chains=%u seed=%" PRIu64 " rounds=%u iters=%u "
+                              "best_objective=%d first_round_at_best=%u elapsed=%.6f "
+                              "claims=%" PRIu64 "\n",
+                              target, policy_hash(&options->policy), options->chains,
+                              options->rng_seed, result->rounds, options->iterations_per_round,
+                              result->best_exact, result->first_round_at_best, elapsed,
+                              result->claims_checked);
+        return length >= 0 && (size_t)length < capacity;
+    }
     int length = snprintf(line, capacity, "TRIAL target=(3,%d,%d) policy_hash=%016" PRIx64
                          " chains=%u seed=%" PRIu64 " rounds=%u iters=%u best_exact=%d "
                          "first_round_at_best=%u elapsed=%.6f claims=%" PRIu64 "\n",
@@ -1948,12 +2393,36 @@ static bool print_trial_line(FILE *stream, const Options *options, const FarmRes
     return fputs(line, stream) >= 0;
 }
 
+static bool parse_color_thresholds(const char *text, int thresholds[MAX_COLORS], int *count) {
+    size_t length = strlen(text);
+    if (length == 0 || length >= 64) return false;
+    char copy[64];
+    memcpy(copy, text, length + 1);
+    int parsed_count = 0;
+    char *part = copy;
+    for (char *cursor = copy;; ++cursor) {
+        if (*cursor != ',' && *cursor != '\0') continue;
+        char delimiter = *cursor;
+        *cursor = '\0';
+        if (parsed_count == MAX_COLORS || *part == '\0' ||
+            !parse_int(part, &thresholds[parsed_count]) ||
+            thresholds[parsed_count] < 3 || thresholds[parsed_count] > 5) return false;
+        ++parsed_count;
+        if (delimiter == '\0') break;
+        part = cursor + 1;
+    }
+    if (parsed_count < 2) return false;
+    *count = parsed_count;
+    return true;
+}
+
 static void usage(FILE *stream) {
     fprintf(stream,
             "usage: ramsey-farm t n [--chains N] [--iters-per-round K] "
             "[--max-rounds R] [--rng-seed S] [--checkpoint FILE] "
             "[--checkpoint-every R] [--journal FILE] [--policy FILE] "
             "[--policy-KEY VALUE]\n"
+            "       ramsey-farm --colors t1,t2[,t3[,t4]] n [existing flags]\n"
             "       ramsey-farm --resume FILE [--checkpoint NEWFILE] [--max-rounds R] "
             "[--journal FILE] [--policy FILE] [--policy-KEY VALUE]\n"
             "       (--resume writes back to FILE unless --checkpoint overrides it)\n"
@@ -1964,7 +2433,8 @@ static void usage(FILE *stream) {
             "       ramsey-farm --bench [--chains N] [--iters-per-round K] "
             "[--max-rounds R] [--rng-seed S] [--policy FILE] [--policy-KEY VALUE]\n"
             "policy keys: add-bias remove-bias random-skip greedy-samples tabu-tenure "
-            "growth-multiplier stall-rounds\n");
+            "growth-multiplier stall-rounds\n"
+            "multicolor mode requires 2..4 thresholds, each in 3..5, and n <= 64\n");
 }
 
 static bool parse_u32_option(const char *text, uint32_t *value) {
@@ -2137,7 +2607,18 @@ int main(int argc, char **argv) {
                            .policy = DEFAULT_POLICY};
         int option_start = 2;
         bool resume_only = strcmp(argv[1], "--resume") == 0;
-        if (!selftest && !benchmark && !resume_only) {
+        bool colors_mode = strcmp(argv[1], "--colors") == 0;
+        if (!selftest && !benchmark && !resume_only && colors_mode) {
+            if (argc < 4 ||
+                !parse_color_thresholds(argv[2], options.thresholds, &options.k) ||
+                !parse_int(argv[3], &options.n)) {
+                usage(stderr);
+                return 2;
+            }
+            options.colors_mode = true;
+            options.t_n_explicit = true;
+            option_start = 4;
+        } else if (!selftest && !benchmark && !resume_only) {
             if (argc < 3 || !parse_int(argv[1], &options.t) ||
                 !parse_int(argv[2], &options.n)) {
                 usage(stderr);
@@ -2171,10 +2652,17 @@ int main(int argc, char **argv) {
             fprintf(stderr, "checkpoint, resume, and journal options are campaign-only\n");
             return 2;
         }
-        if (!selftest && !benchmark &&
-            (options.t < 2 || options.n < 2 || options.n > MAX_VERTICES)) {
-            fprintf(stderr, "require 2 <= t and 2 <= n <= 64\n");
-            return 2;
+        if (!selftest && !benchmark) {
+            if (options.colors_mode) {
+                if (options.k < 2 || options.k > MAX_COLORS ||
+                    options.n < 2 || options.n > MAX_VERTICES) {
+                    fprintf(stderr, "multicolor mode requires 2..4 colors and 2 <= n <= 64\n");
+                    return 2;
+                }
+            } else if (options.t < 2 || options.n < 2 || options.n > MAX_VERTICES) {
+                fprintf(stderr, "require 2 <= t and 2 <= n <= 64\n");
+                return 2;
+            }
         }
 
         CheckpointData resume = {0};
@@ -2213,26 +2701,45 @@ int main(int argc, char **argv) {
         }
         printf("RESULT=%s\n", result.found ? "FOUND" :
                                       (result.interrupted ? "INTERRUPTED" : "NOT_FOUND"));
-        printf("BEST_SAMPLED_INDEPENDENCE=%d\n", result.best_sampled);
-        if (result.best_exact <= options.n) {
-            printf("BEST_EXACT_INDEPENDENCE=%d\n", result.best_exact);
+        if (options.colors_mode) {
+            printf("BEST_SAMPLED_OBJECTIVE=%d\n", result.best_sampled);
+            if (result.best_exact < INT_MAX) {
+                printf("BEST_EXACT_OBJECTIVE=%d\n", result.best_exact);
+            } else {
+                printf("BEST_EXACT_OBJECTIVE=UNMEASURED\n");
+            }
         } else {
-            printf("BEST_EXACT_INDEPENDENCE=UNMEASURED\n");
+            printf("BEST_SAMPLED_INDEPENDENCE=%d\n", result.best_sampled);
+            if (result.best_exact <= options.n) {
+                printf("BEST_EXACT_INDEPENDENCE=%d\n", result.best_exact);
+            } else {
+                printf("BEST_EXACT_INDEPENDENCE=UNMEASURED\n");
+            }
         }
         printf("CLAIMS_CPU_CHECKED=%" PRIu64 " RESTARTS=%" PRIu64 "\n",
                result.claims_checked, result.restarts);
         printf("CHAIN_ITERATIONS=%" PRIu64 " ROUNDS=%u ELAPSED_SECONDS=%.6f\n",
                result.chain_iterations, result.rounds, result.elapsed);
         if (result.found) {
-            if (!exact_witness(&result.graph, options.t)) {
+            bool verified = options.colors_mode ? coloring_exact_gate(&result.coloring) :
+                                                  exact_witness(&result.graph, options.t);
+            if (!verified) {
                 fprintf(stderr, "refusing to print a GPU result rejected by the CPU verifier\n");
                 return 1;
             }
-            printf("ofBits upper-triangular rows:\n");
-            print_upper_rows(&result.graph);
+            if (options.colors_mode) {
+                printf("planes (List (List Nat)):\n");
+                print_coloring(stdout, &result.coloring);
+            } else {
+                printf("ofBits upper-triangular rows:\n");
+                print_upper_rows(&result.graph);
+            }
             return 0;
         }
-        if (result.best_exact <= options.n) {
+        if (options.colors_mode && result.best_exact < INT_MAX) {
+            printf("best-effort planes (NOT A WITNESS):\n");
+            print_coloring(stdout, &result.exact_coloring);
+        } else if (!options.colors_mode && result.best_exact <= options.n) {
             printf("best-effort ofBits upper-triangular rows (NOT A WITNESS):\n");
             print_upper_rows(&result.exact_graph);
         }
