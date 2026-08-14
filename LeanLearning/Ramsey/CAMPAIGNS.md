@@ -22,3 +22,6 @@ Columns: date, target `(s,t,n)`, tool and budget, RNG seeds, outcome
 | 2026-08-13 | (3,7,22) policy evolution, graded fitness | 30 generations, ~1900 trials | driver default | SUCCESS: 4-for-4 witness-finding policy by gen 20 (best.policy: add-bias -1249, remove-bias 41, random-skip 1, greedy-samples 10, tabu-tenure 14, growth-multiplier 8, stall-rounds 6) |
 | 2026-08-14 | (3,8,27) transfer test, default vs evolved | 3 seeds x 168M chain-iters each | 1-3 | both deficit 1; evolved policy halves claim volume (117k vs 224k) |
 | 2026-08-14 | (3,7,22) witness hunt, evolved policy | 1M chain-iters, 0.19 s | 5 | WITNESS found and kernel-checked: r37Witness22Bits_isRamseyWitness (R(3,7) >= 23, tight) |
+| 2026-08-14 | [3,3,3] n=16 multicolor CPU search | 100x100k budget | 20260814 | extremal witness found in 0.03 s (9,484 moves) |
+| 2026-08-14 | [3,3,5] n=44 multicolor CPU baseline | 100x50k, 156 s | codex demo | best objective 42 |
+| 2026-08-14 | [3,3,5] n=45 multicolor CPU baseline | 100x50k, 177 s | codex demo | best objective 46 |
