@@ -37,10 +37,6 @@ typedef struct {
 } Options;
 
 typedef struct {
-    uint64_t state;
-} Rng;
-
-typedef struct {
     Graph best_graph;
     Objective best_objective;
     uint64_t iterations;
@@ -89,24 +85,6 @@ static void set_tabu_expiry(uint64_t tabu_until[MAX_VERTICES][MAX_VERTICES], int
     int low = u < v ? u : v;
     int high = u < v ? v : u;
     tabu_until[low][high] = expiry;
-}
-
-static Rng make_rng(uint64_t seed) {
-    /* Xorshift64's zero state is absorbing, so zero selects a fixed nonzero state. */
-    return (Rng){.state = seed == 0 ? UINT64_C(0x9e3779b97f4a7c15) : seed};
-}
-
-static uint64_t rng_next(Rng *rng) {
-    uint64_t x = rng->state;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    rng->state = x;
-    return x * UINT64_C(2685821657736338717);
-}
-
-static double rng_unit(Rng *rng) {
-    return (double)(rng_next(rng) >> 11) * (1.0 / 9007199254740992.0);
 }
 
 static Objective objective(const Graph *graph, int s, int t) {

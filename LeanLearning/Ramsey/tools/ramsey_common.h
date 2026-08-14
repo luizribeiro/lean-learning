@@ -17,6 +17,10 @@ typedef struct {
     uint64_t rows[MAX_VERTICES];
 } Graph;
 
+typedef struct {
+    uint64_t state;
+} Rng;
+
 #if defined(__GNUC__) || defined(__clang__)
 #define RAMSEY_MAYBE_UNUSED __attribute__((unused))
 #else
@@ -25,6 +29,28 @@ typedef struct {
 
 static inline RAMSEY_MAYBE_UNUSED uint64_t full_mask(int n) {
     return n == 64 ? UINT64_MAX : (UINT64_C(1) << n) - 1;
+}
+
+static inline RAMSEY_MAYBE_UNUSED Rng make_rng(uint64_t seed) {
+    /* Xorshift64's zero state is absorbing, so zero selects a fixed nonzero state. */
+    return (Rng){.state = seed == 0 ? UINT64_C(0x9e3779b97f4a7c15) : seed};
+}
+
+static inline RAMSEY_MAYBE_UNUSED uint64_t rng_next(Rng *rng) {
+    uint64_t x = rng->state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    rng->state = x;
+    return x * UINT64_C(2685821657736338717);
+}
+
+static inline RAMSEY_MAYBE_UNUSED uint64_t rng_bounded(Rng *rng, uint64_t bound) {
+    return bound == 0 ? 0 : rng_next(rng) % bound;
+}
+
+static inline RAMSEY_MAYBE_UNUSED double rng_unit(Rng *rng) {
+    return (double)(rng_next(rng) >> 11) * (1.0 / 9007199254740992.0);
 }
 
 static inline RAMSEY_MAYBE_UNUSED uint64_t graph_neighbors(const Graph *graph, int vertex,
@@ -111,11 +137,15 @@ static inline RAMSEY_MAYBE_UNUSED int exact_independence_number(const Graph *gra
     return independence;
 }
 
+static inline RAMSEY_MAYBE_UNUSED uint64_t upper_row(const Graph *graph, int vertex) {
+    uint64_t lower = vertex == 63 ? UINT64_MAX : (UINT64_C(1) << (vertex + 1)) - 1;
+    return graph->rows[vertex] & ~lower;
+}
+
 static inline RAMSEY_MAYBE_UNUSED void print_upper_rows(const Graph *graph) {
     printf("[");
     for (int u = 0; u < graph->n; ++u) {
-        uint64_t lower = u == 63 ? UINT64_MAX : (UINT64_C(1) << (u + 1)) - 1;
-        printf("%" PRIu64 "%s", graph->rows[u] & ~lower,
+        printf("%" PRIu64 "%s", upper_row(graph, u),
                u + 1 == graph->n ? "]\n" : ",\n ");
     }
 }
