@@ -25,3 +25,6 @@ Columns: date, target `(s,t,n)`, tool and budget, RNG seeds, outcome
 | 2026-08-14 | [3,3,3] n=16 multicolor CPU search | 100x100k budget | 20260814 | extremal witness found in 0.03 s (9,484 moves) |
 | 2026-08-14 | [3,3,5] n=44 multicolor CPU baseline | 100x50k, 156 s | codex demo | best objective 42 |
 | 2026-08-14 | [3,3,5] n=45 multicolor CPU baseline | 100x50k, 177 s | codex demo | best objective 46 |
+| 2026-08-14 | [3,3,3] n=16 GPU multicolor | 0.5 s | codex demo | extremal witness found, CPU-confirmed |
+| 2026-08-14 | [3,3,5] n=44 GPU multicolor baseline | ~9M chain-iters, 125 s | codex demo | best objective 45 (CPU tool baseline: 42) — multicolor kernel only ~10x single-thread CPU; optimization needed before campaigns |
+| 2026-08-14 | [3,3,5] n=45 GPU multicolor baseline | ~9M chain-iters, 135 s | codex demo | best objective 53 (CPU tool baseline: 46) |
