@@ -18,3 +18,4 @@ Columns: date, target `(s,t,n)`, tool and budget, RNG seeds, outcome
 | 2026-08-13 | (3,9,35) CPU hunt | 18M moves, 116 s | 611-613 | exact α = 10 (deficit 2) |
 | 2026-08-13 | (3,10,40) GPU farm | 4.3B chain-iters, 211 s | 20260813 | exact α = 11 (deficit 2) |
 | 2026-08-13 | (3,9,35) GPU farm, default policy | 222B chain-iters, 13312 rounds | 20260813 | exact α = 10 (deficit 2); paused for policy evolution, v1 checkpoint + binary preserved in campaigns/ |
+| 2026-08-13 | (3,8,27) policy evolution | 3 generations, 108 trials | driver default | NULL RESULT: fitness landscape flat (all trials α = 8, deficit 1) — trial budgets cannot observe deficit-0 events; repointed evolution at (3,7,22) where witnesses are observable |
