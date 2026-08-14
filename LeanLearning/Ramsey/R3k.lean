@@ -84,6 +84,22 @@ def r310Witness39Bits : List Nat := [8665465938,
  0,
  0]
 
+/-- A (3,7,22) Ramsey graph found on 2026-08-14 by this repository's own
+GPU tabu search running a policy tuned by `LeanLearning/Ramsey/tools/evolve.py`,
+then verified
+independently before kernel checking. -/
+def r37Witness22Bits : List Nat :=
+  [17706, 174144, 2232488, 295440, 1060096, 1583104, 787584, 84224, 790528,
+    153600, 69632, 2097152, 32768, 81920, 3145728, 1638400, 393216, 1572864,
+    3145728, 2097152, 0, 0]
+
+set_option maxRecDepth 100000 in
+/-- This graph certifies `R(3,7) > 22`, i.e. `R(3,7) ≥ 23`, which is tight:
+`R(3,7) = 23` (Kalbfleisch 1966; Graver–Yackel 1968). -/
+theorem r37Witness22Bits_isRamseyWitness :
+    IsRamseyWitness 3 7 (ofBits 22 r37Witness22Bits) :=
+  ramseyCheck_sound (by rfl)
+
 set_option maxRecDepth 100000 in
 set_option maxHeartbeats 4000000 in
 -- the `rfl` walks the checker's full independent-set search tree, which for
