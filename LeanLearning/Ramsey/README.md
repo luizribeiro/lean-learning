@@ -287,8 +287,10 @@ triangles, edges in the common neighborhood for `K_4`, and triangles in it for `
 Each chain stores one adjacency plane per color. Those planes partition the edges of `K_n`; a move
 clears an edge in its old plane and sets it in a new plane, with no separate color map. The exact
 objective is the sum of monochromatic forbidden-clique counts and is updated from the two
-cliques-through-edge deltas. Random proper colorings seed chains, while a 16-entry `(edge,
-old-color)` tabu ring, fixed-point noise, and stagnation restarts provide diversification.
+cliques-through-edge deltas. Each iteration locates a current forbidden clique and evaluates only
+recolorings of its edges, bounding the neighborhood at 30 moves for the supported thresholds and
+color counts. Random proper colorings seed chains, while a 16-entry `(edge, old-color)` tabu ring,
+fixed-point noise, and stagnation restarts provide diversification.
 
 GPU state remains untrusted. Before a zero objective or persisted finalist is accepted, the host
 checks every plane for symmetry, diagonal and out-of-range bits, checks that planes are pairwise
@@ -312,11 +314,12 @@ GPU-chain-iterations/s comparison against `multicolor-search`. Build both CPU to
 `RAMSEY_SEARCH_CPU` and `RAMSEY_MULTICOLOR_CPU` to override their paths. On an Apple M3 Ultra
 sharing the GPU with another campaign on 2026-08-14, the default protocol measured 73,108
 multicolor GPU chain-iterations/second versus 7,506 single-thread CPU iterations/second, a
-9.739x ratio. The CPU side used one restart, 20,000 iterations, seed 1, tabu tenure 13, and
-temperature 0.7. These are point-in-time engine iteration rates, not identical instruction mixes.
+9.739x ratio (pre-optimization). The CPU side used one restart, 20,000 iterations, seed 1, tabu
+tenure 13, and temperature 0.7. These are point-in-time engine iteration rates, not identical
+instruction mixes.
 
-Bounded demonstrations from the same shared-device run used 1,024 chains, 256 iterations per
-round, and 32 rounds for the frontier cases:
+Bounded demonstrations from the same shared-device run (pre-optimization) used 1,024 chains, 256
+iterations per round, and 32 rounds for the frontier cases:
 
 | Target | Result | Best exact objective | CPU baseline | Elapsed |
 | --- | --- | ---: | ---: | ---: |
