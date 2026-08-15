@@ -3,6 +3,7 @@
 result
 /ramsey-search
 /circulant-sweep
+/cyclic-multicolor-sweep
 /ramsey-farm
 
 # Ramsey campaign working state (knowledge goes in CAMPAIGNS.md / Lean certificates)

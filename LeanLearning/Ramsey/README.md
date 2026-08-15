@@ -9,6 +9,7 @@ Build from the repository root:
 ```sh
 cc -std=c11 -O2 -Wall -Wextra -Werror -o ramsey-search LeanLearning/Ramsey/tools/ramsey-search.c
 cc -std=c11 -O2 -Wall -Wextra -Werror -o circulant-sweep LeanLearning/Ramsey/tools/circulant-sweep.c
+cc -std=c11 -O2 -Wall -Wextra -Werror -o cyclic-multicolor-sweep LeanLearning/Ramsey/tools/cyclic-multicolor-sweep.c
 cc -std=c11 -O2 -Wall -Wextra -Werror -o multicolor-search LeanLearning/Ramsey/tools/multicolor-search.c
 clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation -o ramsey-farm LeanLearning/Ramsey/tools/ramsey-farm.m
 ```
@@ -246,6 +247,34 @@ ramseyCheck_sound (by rfl)
 Lean then kernel-checks the certificate independently of this search program.
 
 ## Multicolor witness search
+
+### Cyclic exhaustive sweep
+
+`cyclic-multicolor-sweep.c` exhaustively assigns colors to the
+`floor(n / 2)` cyclic difference classes. It accepts two to four thresholds from 3 through 6,
+prunes a prefix as soon as its newly assigned class creates a forbidden monochromatic clique,
+and reconstructs every surviving complete coloring for an independent exact clique-count and
+edge-coverage check.
+
+```sh
+./cyclic-multicolor-sweep --selftest
+./cyclic-multicolor-sweep 3,3,3 16
+./cyclic-multicolor-sweep 3,3,5 45 --max-nodes 100000000
+./cyclic-multicolor-sweep 3,3,3 16 --all
+```
+
+The default stops at the first exact-verified witness. `--all` exhausts the covered search and
+counts every representative, while `--max-nodes N` gives an honest bounded run whose verdict is
+`CAPPED` if unexplored branches remain. Colors with the same threshold are interchangeable, so
+the sweep introduces colors within each equal-threshold group in index order. Consequently it is
+complete modulo independent permutations of equal-threshold colors, but `--all` counts orbit
+representatives rather than all labeled-color assignments. No reduction is made between colors
+with different thresholds.
+
+Successful output uses the same upper-triangular `List (List Nat)` plane format as
+`multicolor-search`. Paste the planes into a Lean definition and discharge the final handoff with
+`multicolorCheck_sound (by rfl)` from `Multicolor.lean`; the C verifier is a defensive gate, while
+the Lean kernel remains the trust boundary.
 
 `multicolor-search.c` searches proper edge-colorings of `K_n` with two to four colors. Its
 objective is the total number of forbidden cliques: for thresholds `[t1,...,tk]`, it sums the
