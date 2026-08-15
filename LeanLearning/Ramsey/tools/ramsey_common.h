@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 enum { MAX_VERTICES = 64 };
@@ -150,6 +151,19 @@ static inline RAMSEY_MAYBE_UNUSED void print_upper_rows(const Graph *graph) {
     }
 }
 
+static inline RAMSEY_MAYBE_UNUSED void print_planes(FILE *stream, const Graph *planes, int count) {
+    fprintf(stream, "[\n");
+    for (int plane = 0; plane < count; ++plane) {
+        fprintf(stream, "  [");
+        for (int u = 0; u < planes[plane].n; ++u) {
+            fprintf(stream, "%" PRIu64 "%s", upper_row(&planes[plane], u),
+                    u + 1 == planes[plane].n ? "]" : ", ");
+        }
+        fprintf(stream, "%s\n", plane + 1 == count ? "" : ",");
+    }
+    fprintf(stream, "]\n");
+}
+
 static inline RAMSEY_MAYBE_UNUSED double elapsed_seconds(struct timespec start,
                                                          struct timespec end) {
     return (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
@@ -186,6 +200,41 @@ static inline RAMSEY_MAYBE_UNUSED bool parse_int(const char *text, int *value) {
         return false;
     }
     *value = (int)parsed;
+    return true;
+}
+
+static inline RAMSEY_MAYBE_UNUSED bool parse_thresholds(const char *text, int *thresholds,
+                                                        int *count, int max_colors,
+                                                        int max_threshold) {
+    size_t length = strlen(text);
+    if (length == 0 || length >= 128 || max_colors < 2 || max_threshold < 3) {
+        return false;
+    }
+    char copy[128];
+    memcpy(copy, text, length + 1);
+    int parsed_count = 0;
+    char *part = copy;
+    for (char *cursor = copy;; ++cursor) {
+        if (*cursor != ',' && *cursor != '\0') {
+            continue;
+        }
+        char delimiter = *cursor;
+        *cursor = '\0';
+        if (parsed_count == max_colors || *part == '\0' ||
+            !parse_int(part, &thresholds[parsed_count]) || thresholds[parsed_count] < 3 ||
+            thresholds[parsed_count] > max_threshold) {
+            return false;
+        }
+        ++parsed_count;
+        if (delimiter == '\0') {
+            break;
+        }
+        part = cursor + 1;
+    }
+    if (parsed_count < 2) {
+        return false;
+    }
+    *count = parsed_count;
     return true;
 }
 

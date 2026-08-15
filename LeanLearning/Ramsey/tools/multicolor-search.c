@@ -131,19 +131,6 @@ static bool exact_gate(const Coloring *coloring) {
     return full_objective(coloring) == 0;
 }
 
-static void print_planes(FILE *stream, const Coloring *coloring) {
-    fprintf(stream, "[\n");
-    for (int color = 0; color < coloring->k; ++color) {
-        fprintf(stream, "  [");
-        for (int u = 0; u < coloring->n; ++u) {
-            fprintf(stream, "%" PRIu64 "%s", upper_row(&coloring->planes[color], u),
-                    u + 1 == coloring->n ? "]" : ", ");
-        }
-        fprintf(stream, "%s\n", color + 1 == coloring->k ? "" : ",");
-    }
-    fprintf(stream, "]\n");
-}
-
 static Move choose_move(const Coloring *coloring, uint64_t objective, uint64_t iteration,
                         uint64_t best_objective, const uint64_t tabu[MAX_EDGES][MAX_COLORS],
                         double temperature, Rng *rng) {
@@ -336,7 +323,7 @@ static bool boundary_selftest(void) {
         fprintf(stderr, "selftest: could not open n=64 print sink\n");
         return false;
     }
-    print_planes(sink, &coloring);
+    print_planes(sink, coloring.planes, coloring.k);
     if (fclose(sink) != 0) {
         fprintf(stderr, "selftest: could not close n=64 print sink\n");
         return false;
@@ -409,38 +396,6 @@ static bool selftest(void) {
     return true;
 }
 
-static bool parse_thresholds(const char *text, int *thresholds, int *k) {
-    size_t length = strlen(text);
-    if (length == 0 || length >= 128) {
-        return false;
-    }
-    char copy[128];
-    memcpy(copy, text, length + 1);
-    int count = 0;
-    char *part = copy;
-    for (char *cursor = copy;; ++cursor) {
-        if (*cursor != ',' && *cursor != '\0') {
-            continue;
-        }
-        char delimiter = *cursor;
-        *cursor = '\0';
-        if (count == MAX_COLORS || *part == '\0' || !parse_int(part, &thresholds[count]) ||
-            thresholds[count] < 3) {
-            return false;
-        }
-        ++count;
-        if (delimiter == '\0') {
-            break;
-        }
-        part = cursor + 1;
-    }
-    if (count < 2) {
-        return false;
-    }
-    *k = count;
-    return true;
-}
-
 static bool parse_double_value(const char *text, double *value) {
     char *end = NULL;
     if (*text == '-' || *text == '\0') {
@@ -475,8 +430,9 @@ int main(int argc, char **argv) {
                              .seed = 1,
                              .tabu_tenure = 13,
                              .temperature = 0.7};
-    if (argc < 3 || !parse_thresholds(argv[1], thresholds, &k) || !parse_int(argv[2], &n) ||
-        n < 1 || n > MAX_VERTICES) {
+    if (argc < 3 ||
+        !parse_thresholds(argv[1], thresholds, &k, MAX_COLORS, INT_MAX) ||
+        !parse_int(argv[2], &n) || n < 1 || n > MAX_VERTICES) {
         usage();
         return 2;
     }
@@ -532,7 +488,7 @@ int main(int argc, char **argv) {
     printf("verdict: %s\n", result.found ? "witness found and exact-verified" : "not found");
     if (result.found) {
         printf("planes (List (List Nat)):\n");
-        print_planes(stdout, &result.best);
+        print_planes(stdout, result.best.planes, result.best.k);
     }
     return result.found ? 0 : 1;
 }
