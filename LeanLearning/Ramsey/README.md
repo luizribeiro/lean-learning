@@ -10,6 +10,7 @@ Build from the repository root:
 cc -std=c11 -O2 -Wall -Wextra -Werror -o ramsey-search LeanLearning/Ramsey/tools/ramsey-search.c
 cc -std=c11 -O2 -Wall -Wextra -Werror -o circulant-sweep LeanLearning/Ramsey/tools/circulant-sweep.c
 cc -std=c11 -O2 -Wall -Wextra -Werror -o cyclic-multicolor-sweep LeanLearning/Ramsey/tools/cyclic-multicolor-sweep.c
+cc -std=c11 -O2 -Wall -Wextra -Werror -o cayley-multicolor-sweep LeanLearning/Ramsey/tools/cayley-multicolor-sweep.c
 cc -std=c11 -O2 -Wall -Wextra -Werror -o multicolor-search LeanLearning/Ramsey/tools/multicolor-search.c
 clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation -o ramsey-farm LeanLearning/Ramsey/tools/ramsey-farm.m
 ```
@@ -370,3 +371,35 @@ The `[3,3,5]` targets are a research frontier, not a routine regression test. In
 “[New bounds for some small multicolor Ramsey numbers](https://arxiv.org/abs/2509.03784)”
 attempted `R(3,3,5)` and reports only tying the best known lower bounds. A bounded run's nonzero
 best objective is an honest search baseline, not evidence of nonexistence.
+
+### Abelian-group Cayley multicolor sweep
+
+`tools/cayley-multicolor-sweep.c` searches edge colorings induced by inverse-pair
+difference classes of a listed finite abelian group. Build it with the strict
+command in the shared build block above. For example:
+
+```sh
+./cayley-multicolor-sweep --selftest
+./cayley-multicolor-sweep 3,3,5 3x15 --max-nodes 1000000
+```
+
+The CLI syntax is
+`cayley-multicolor-sweep t1,t2[,t3[,t4]] c1xc2x... [--all] [--max-nodes N]`.
+The group is a direct product of cyclic factors, written with `x`; for example,
+`3x15` means `Z_3 x Z_15`, while `47` means the cyclic group `Z_47`. The product
+must have order at most 64. Elements use mixed-radix indices, and each edge
+color is determined by an inverse class `{g,-g}` (or `{g}` when `g` is its own
+inverse).
+
+Distinct specs may denote isomorphic groups; for example, `2x4x6` and
+`2x2x12` are isomorphic, so running both is a consistency check rather than
+additional coverage.
+
+`EXHAUSTED` covers every symmetry-reduced Cayley class coloring of the listed
+group only. It does not cover arbitrary edge colorings or other groups of the
+same order. `CAPPED` means the node budget ended an incomplete search.
+
+Every reported witness is reconstructed and checked from scratch. The printed
+`planes (List (List Nat))` value is the Lean handoff: copy it into the target
+development as the list of upper-row bitmask planes, preserving the printed
+color order and the mixed-radix vertex indices.
